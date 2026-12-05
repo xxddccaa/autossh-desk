@@ -34,6 +34,7 @@ class TunnelFields(BaseModel):
     connect_timeout: int = Field(default=10, ge=1, le=120)
     auto_reconnect: bool = True
     auto_start: bool = False
+    auto_clean_conflict: bool = False
 
     @field_validator("name")
     @classmethod
@@ -74,6 +75,12 @@ class TunnelInput(TunnelFields):
     pass
 
 
+class TunnelOrderInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[str]
+
+
 class TunnelPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -90,8 +97,16 @@ class TunnelPatch(BaseModel):
     connect_timeout: int | None = Field(default=None, ge=1, le=120)
     auto_reconnect: bool | None = None
     auto_start: bool | None = None
+    auto_clean_conflict: bool | None = None
 
-    @field_validator("name", "ssh_target", "remote_bind_host", "target_host", "identity_file")
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, value: str | None) -> str:
+        if value is None or not value.strip():
+            raise ValueError("名称不能为空")
+        return value.strip()
+
+    @field_validator("ssh_target", "remote_bind_host", "target_host", "identity_file")
     @classmethod
     def clean_strings(cls, value: str | None) -> str | None:
         if value is None:

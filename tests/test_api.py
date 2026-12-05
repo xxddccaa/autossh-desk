@@ -14,9 +14,12 @@ from backend.app.main import create_app
 from backend.app.models import Tunnel
 from backend.app.processes import (
     ProcessRecord,
+    build_autossh_args,
+    load_record,
     marker_for,
     process_signature,
     save_record,
+    stop_record,
 )
 from backend.app.schemas import CheckResult, RemoteListener
 
@@ -104,6 +107,180 @@ def test_invalid_tunnel_input_is_rejected(client: TestClient):
         json=tunnel_payload(password="must-not-be-stored"),
     )
     assert response.status_code == 422
+
+
+def listed_tunnel_ids(client: TestClient) -> list[str]:
+    return [item["tunnel"]["id"] for item in client.get("/api/tunnels").json()]
+
+
+def test_tunnel_order_persists_and_new_tunnels_append(test_settings: Settings):
+    with TestClient(create_app(test_settings)) as client:
+        (original_id,) = listed_tunnel_ids(client)
+        created = client.post("/api/tunnels", json=tunnel_payload()).json()["tunnel"]["id"]
+        ordered_ids = [created, original_id]
+        response = client.put("/api/tunnels/order", json={"ids": ordered_ids})
+        assert response.status_code == 200, response.text
+        assert [item["tunnel"]["id"] for item in response.json()] == ordered_ids
+        for invalid_ids in ([original_id], [original_id, original_id], [original_id, "missing"]):
+            assert client.put("/api/tunnels/order", json={"ids": invalid_ids}).status_code == 409
+            assert listed_tunnel_ids(client) == ordered_ids
+        duplicate = client.post(f"/api/tunnels/{created}/duplicate").json()["tunnel"]["id"]
+        added = client.post("/api/tunnels", json=tunnel_payload(remote_port=16010))
+        assert added.status_code == 201
+        ordered_ids.extend([duplicate, added.json()["tunnel"]["id"]])
+
+    with TestClient(create_app(test_settings)) as restarted:
+        assert listed_tunnel_ids(restarted) == ordered_ids
+        with restarted.websocket_connect("/api/ws") as events:
+            snapshot = events.receive_json()
+        assert [item["tunnel"]["id"] for item in snapshot["statuses"]] == ordered_ids
+
+
+def test_last_tunnel_stays_deleted_after_restart(test_settings: Settings):
+    with TestClient(create_app(test_settings)) as client:
+        (tunnel_id,) = listed_tunnel_ids(client)
+        assert client.delete(f"/api/tunnels/{tunnel_id}").status_code == 204
+        assert client.delete(f"/api/tunnels/{tunnel_id}").status_code == 404
+
+    with TestClient(create_app(test_settings)) as restarted:
+        assert listed_tunnel_ids(restarted) == []
+
+
+def test_managed_tunnel_must_stop_before_delete(client: TestClient):
+    (tunnel_id,) = listed_tunnel_ids(client)
+    client.app.state.supervisor._runtime(tunnel_id).managed = True
+
+    assert client.delete(f"/api/tunnels/{tunnel_id}").status_code == 409
+    assert listed_tunnel_ids(client) == [tunnel_id]
+
+
+def test_rename_running_tunnel_preserves_runtime_and_validates_name(client: TestClient):
+    (tunnel_id,) = listed_tunnel_ids(client)
+    runtime = client.app.state.supervisor._runtime(tunnel_id)
+    runtime.managed = True
+    runtime.state = "connected"
+    runtime.autossh_pid = 12345
+    path = f"/api/tunnels/{tunnel_id}"
+
+    renamed = client.patch(path, json={"name": "  Example Gateway  "})
+    assert renamed.status_code == 200
+    assert renamed.json()["tunnel"]["name"] == "Example Gateway"
+    assert renamed.json()["runtime"]["autossh_pid"] == 12345
+    assert renamed.json()["runtime"]["state"] == "connected"
+    assert client.get(path).json()["tunnel"]["name"] == "Example Gateway"
+    for name in (" ", None, "a" * 81):
+        assert client.patch(path, json={"name": name}).status_code == 422
+    assert client.patch(path, json={"name": "Other", "remote_port": 15555}).status_code == 409
+
+
+def test_process_scan_timeout_blocks_tunnel_start(client, monkeypatch):
+    (tunnel_id,) = listed_tunnel_ids(client)
+    supervisor = client.app.state.supervisor
+
+    run = subprocess.run
+    diagnostic_calls = []
+
+    def unavailable(command, **kwargs):
+        if command[0] == "/bin/ps":
+            raise subprocess.TimeoutExpired(command, 3)
+        return run(command, **kwargs)
+
+    async def unexpected_diagnostics(tunnel):
+        diagnostic_calls.append(tunnel)
+        raise OSError("unexpected startup diagnostic")
+
+    monkeypatch.setattr(supervisor.diagnostics, "run", unexpected_diagnostics)
+    monkeypatch.setattr("backend.app.processes.subprocess.run", unavailable)
+    response = client.post(f"/api/tunnels/{tunnel_id}/start")
+
+    assert response.status_code == 200
+    assert response.json()["started"] is False
+    assert response.json()["runtime"]["next_retry_at"] is not None
+    assert diagnostic_calls == []
+    assert client.delete(f"/api/tunnels/{tunnel_id}").status_code == 409
+
+
+@pytest.mark.parametrize("scan_times_out", [True, False])
+def test_stop_record_waits_for_confirmed_exit(client, monkeypatch, scan_times_out):
+    from backend.app import processes
+
+    record = ProcessRecord("fixture", 12345, 12345, "", "fixture", "", "autossh", marker_for("fixture"))
+    command = f"autossh -o SetEnv={record.marker}"
+    signals = []
+    run = subprocess.run
+
+    def read_processes(arguments, **kwargs):
+        if arguments[0] != "/bin/ps":
+            return run(arguments, **kwargs)
+        if signals and scan_times_out:
+            raise subprocess.TimeoutExpired(arguments, 3)
+        return subprocess.CompletedProcess(arguments, 0, f"12345 1 12345 {command}\n")
+
+    monkeypatch.setattr(processes, "verify_record", lambda _record: True)
+    monkeypatch.setattr(processes.subprocess, "run", read_processes)
+    monkeypatch.setattr(processes.os, "killpg", lambda _group, sent: signals.append(sent))
+
+    stopped, _message = client.portal.call(lambda: stop_record(record, timeout=0))
+
+    assert not stopped
+    assert len(signals) == (1 if scan_times_out else 2)
+
+
+def test_temporary_process_check_failure_keeps_live_record(test_settings: Settings, monkeypatch):
+    app = create_app(test_settings)
+    supervisor = app.state.supervisor
+    (tunnel,) = supervisor.list_tunnels()
+    executable = test_settings.data_dir / "autossh"
+    executable.symlink_to("/bin/sh")
+    marker = marker_for(tunnel.id)
+    with subprocess.Popen([str(executable), "-c", "read ignored", marker], stdin=subprocess.PIPE, start_new_session=True) as process:
+        try:
+            signature = process_signature(process.pid)
+            assert signature
+            record = ProcessRecord(tunnel.id, process.pid, process.pid, "2026-11-02T00:00:00+00:00", signature, "fixture", str(executable), marker)
+            save_record(test_settings.records_dir, record)
+            with TestClient(app) as client:
+                monkeypatch.setattr("backend.app.processes.process_signature", lambda pid: None)
+                client.portal.call(lambda: supervisor._monitor_tunnel(tunnel.id, force=True))
+                assert load_record(test_settings.records_dir, tunnel.id) == record
+                assert supervisor.status(tunnel.id).runtime.autossh_pid == process.pid
+                assert process.poll() is None
+        finally:
+            assert process.stdin is not None
+            process.stdin.close()
+
+
+@pytest.mark.parametrize("matching_command", [True, False])
+def test_adopts_only_matching_process_when_record_is_missing(test_settings: Settings, monkeypatch, matching_command):
+    app = create_app(test_settings)
+    supervisor = app.state.supervisor
+    (tunnel,) = supervisor.list_tunnels()
+    executable = "/opt/homebrew/bin/autossh"
+    arguments = build_autossh_args(tunnel, executable)
+    if not matching_command:
+        arguments[-1] = "other.example.com"
+    signature = "Mon Nov  2 00:00:00 2026"
+    rows = [{"pid": 12345, "ppid": 1, "pgid": 12345, "command": " ".join(arguments)}]
+    monkeypatch.setattr(supervisor.diagnostics, "find_autossh", lambda: executable)
+    monkeypatch.setattr("backend.app.processes.process_table", lambda: rows)
+    monkeypatch.setattr("backend.app.processes.process_signature", lambda pid: signature)
+    monkeypatch.setattr("backend.app.processes.process_command", lambda pid: rows[0]["command"])
+
+    with TestClient(app) as client:
+        runtime = client.get(f"/api/tunnels/{tunnel.id}").json()["runtime"]
+        record = load_record(test_settings.records_dir, tunnel.id)
+        assert runtime["managed"] is matching_command
+        if matching_command:
+            assert record is not None and record.autossh_pid == 12345
+        else:
+            assert record is None
+
+            async def unexpected_diagnostics(_tunnel):
+                pytest.fail("A conflicting local candidate must block startup and cleanup")
+
+            monkeypatch.setattr(supervisor.diagnostics, "run", unexpected_diagnostics)
+            started = client.post(f"/api/tunnels/{tunnel.id}/start").json()
+            assert started["started"] is False
 
 
 def test_mutating_api_requires_local_session_token(test_settings: Settings):
@@ -567,8 +744,14 @@ def test_existing_database_adds_manual_stop_state(test_settings: Settings):
     existing = Database(test_settings.database_path)
     with existing.session() as session:
         existing_id = session.query(Tunnel).first().id
+        later = Tunnel(**tunnel_payload())
+        session.add(later)
+        session.commit()
+        later_id = later.id
     with existing.engine.begin() as connection:
         connection.exec_driver_sql("ALTER TABLE tunnels DROP COLUMN manually_stopped")
+        connection.exec_driver_sql("ALTER TABLE tunnels DROP COLUMN auto_clean_conflict")
+        connection.exec_driver_sql("ALTER TABLE tunnels DROP COLUMN display_order")
     existing.engine.dispose()
 
     migrated = Database(test_settings.database_path)
@@ -577,7 +760,52 @@ def test_existing_database_adds_manual_stop_state(test_settings: Settings):
         assert tunnel is not None
         assert tunnel.id == existing_id
         assert tunnel.manually_stopped is False
+        assert tunnel.auto_clean_conflict is False
+        assert [item.id for item in session.query(Tunnel).order_by(Tunnel.display_order)] == [
+            existing_id,
+            later_id,
+        ]
     migrated.engine.dispose()
+
+
+def test_automatic_cleanup_requires_opt_in_and_is_not_copied(client: TestClient):
+    existing = client.get("/api/tunnels").json()[0]["tunnel"]
+    assert existing["auto_clean_conflict"] is False
+    created = client.post("/api/tunnels", json=tunnel_payload()).json()["tunnel"]
+    assert created["auto_clean_conflict"] is False
+    enabled = client.patch(
+        f"/api/tunnels/{created['id']}", json={"auto_clean_conflict": True}
+    )
+    assert enabled.status_code == 200
+    assert enabled.json()["tunnel"]["auto_clean_conflict"] is True
+    duplicate = client.post(f"/api/tunnels/{created['id']}/duplicate")
+    assert duplicate.status_code == 201
+    assert duplicate.json()["tunnel"]["auto_clean_conflict"] is False
+    disabled = client.patch(
+        f"/api/tunnels/{created['id']}", json={"auto_clean_conflict": False}
+    )
+    assert disabled.status_code == 200
+    assert disabled.json()["tunnel"]["auto_clean_conflict"] is False
+
+
+def test_changing_cleanup_endpoint_requires_new_authorization(client: TestClient):
+    created = client.post(
+        "/api/tunnels", json=tunnel_payload(auto_clean_conflict=True)
+    ).json()["tunnel"]
+    assert created["auto_clean_conflict"] is True
+    renamed = client.patch(
+        f"/api/tunnels/{created['id']}", json={"name": "重新命名"}
+    ).json()["tunnel"]
+    assert renamed["auto_clean_conflict"] is True
+    changed = client.patch(
+        f"/api/tunnels/{created['id']}", json={"remote_port": 16002}
+    ).json()["tunnel"]
+    assert changed["auto_clean_conflict"] is False
+    authorized = client.patch(
+        f"/api/tunnels/{created['id']}",
+        json={"remote_port": 16003, "auto_clean_conflict": True},
+    ).json()["tunnel"]
+    assert authorized["auto_clean_conflict"] is True
 
 
 def test_data_dir_and_environment_preserve_existing_installation(tmp_path, monkeypatch):

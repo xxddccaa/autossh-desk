@@ -104,7 +104,7 @@ def args_hash(args: list[str]) -> str:
     return digest.hexdigest()
 
 
-def _ps_output(args: list[str], timeout: float = 3) -> str:
+def _ps_output(args: list[str], timeout: float = 3, *, required: bool = False) -> str:
     try:
         return subprocess.run(
             args,
@@ -113,9 +113,11 @@ def _ps_output(args: list[str], timeout: float = 3) -> str:
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=timeout,
-            check=False,
+            check=required,
         ).stdout
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.SubprocessError) as exc:
+        if required:
+            raise OSError("无法读取本机进程表") from exc
         return ""
 
 
@@ -142,7 +144,7 @@ def process_group(pid: int) -> int | None:
 
 
 def process_table() -> list[dict[str, Any]]:
-    output = _ps_output(["/bin/ps", "-axo", "pid=,ppid=,pgid=,command="])
+    output = _ps_output(["/bin/ps", "-wwaxo", "pid=,ppid=,pgid=,command="], required=True)
     rows: list[dict[str, Any]] = []
     for line in output.splitlines():
         parts = line.strip().split(None, 3)
@@ -156,6 +158,8 @@ def process_table() -> list[dict[str, Any]]:
                 "command": parts[3],
             }
         )
+    if not rows:
+        raise OSError("本机进程表读取结果为空")
     return rows
 
 
@@ -169,13 +173,35 @@ def verify_record(record: ProcessRecord) -> bool:
     command = process_command(record.autossh_pid)
     if signature is None or command is None or signature != record.process_signature:
         return False
-    if record.marker not in command:
+    return _matches_record_command(record, command)
+
+
+def _matches_record_command(record: ProcessRecord, command: str) -> bool:
+    return record.marker in command and "autossh" in Path(command.split(None, 1)[0]).name
+
+
+def record_may_be_running(record: ProcessRecord) -> bool:
+    pid = record.autossh_pid
+    if pid <= 1:
         return False
-    return "autossh" in Path(command.split(None, 1)[0]).name
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    signature = process_signature(pid)
+    if signature is not None and signature != record.process_signature:
+        return False
+    command = process_command(pid)
+    return command is None or _matches_record_command(record, command)
 
 
 def find_ssh_pid(record: ProcessRecord) -> int | None:
-    rows = process_table()
+    try:
+        rows = process_table()
+    except OSError:
+        return None
     children: dict[int, list[dict[str, Any]]] = {}
     for row in rows:
         if row["ppid"] is not None:
@@ -198,12 +224,51 @@ def find_ssh_pid(record: ProcessRecord) -> int | None:
 
 
 def find_profile_processes(tunnel_id: str) -> list[dict[str, Any]]:
-    markers = (marker_for(tunnel_id), f"WIKITUNNEL_PROFILE={tunnel_id}")
+    markers = {f"SetEnv={marker_for(tunnel_id)}", f"SetEnv=WIKITUNNEL_PROFILE={tunnel_id}"}
     return [
         row
         for row in process_table()
-        if any(marker in row["command"] for marker in markers) and "autossh" in row["command"]
+        if Path(row["command"].split(None, 1)[0]).name == "autossh"
+        and markers.intersection(row["command"].split())
     ]
+
+
+def recover_record(tunnel: Tunnel, autossh_path: str | None, log_path: Path) -> ProcessRecord | None:
+    candidates = find_profile_processes(tunnel.id)
+    if not candidates:
+        return None
+    if len(candidates) != 1 or not autossh_path:
+        raise ValueError("无法唯一确认现有的本机 autossh")
+
+    candidate = candidates[0]
+    pid = candidate["pid"]
+    executable = Path(candidate["command"].split(None, 1)[0])
+    if candidate["pgid"] != pid or executable.resolve() != Path(autossh_path).resolve():
+        raise ValueError("本机 autossh 的进程组或程序路径与配置不符")
+
+    marker = marker_for(tunnel.id)
+    if f"SetEnv={marker}" not in candidate["command"].split():
+        marker = f"WIKITUNNEL_PROFILE={tunnel.id}"
+    args = build_autossh_args(tunnel, str(executable))
+    args[args.index(f"SetEnv={marker_for(tunnel.id)}")] = f"SetEnv={marker}"
+    signature = process_signature(pid)
+    if not signature or candidate["command"] != " ".join(args):
+        raise ValueError("本机 autossh 的启动参数与配置不符，正在等待复核")
+
+    try:
+        log_offset = log_path.stat().st_size
+    except FileNotFoundError:
+        log_offset = 0
+    try:
+        started_at = datetime.strptime(signature, "%a %b %d %H:%M:%S %Y").astimezone(timezone.utc).isoformat()
+    except ValueError:
+        started_at = now_iso()
+    record = ProcessRecord(
+        tunnel.id, pid, pid, started_at, signature, args_hash(args), str(executable), marker, log_offset
+    )
+    if not verify_record(record) or not group_is_fully_managed(record):
+        raise ValueError("本机 autossh 的进程身份或子进程尚未确认")
+    return record
 
 
 def process_group_members(record: ProcessRecord) -> list[dict[str, Any]]:
@@ -229,46 +294,39 @@ def group_is_fully_managed(record: ProcessRecord) -> bool:
 
 
 async def stop_record(record: ProcessRecord, timeout: float = 5.0) -> tuple[bool, str]:
-    if not verify_record(record):
-        return False, "PID 已失效或命令行 marker 不匹配，未发送信号"
-    pid = record.autossh_pid
-    group_managed = group_is_fully_managed(record)
     try:
-        if group_managed:
-            os.killpg(record.pgid, signal.SIGTERM)
-        else:
-            os.kill(pid, signal.SIGTERM)
+        if not verify_record(record):
+            if not record_may_be_running(record) and not process_group_members(record):
+                return True, "进程已退出"
+            return False, "PID 已失效或命令行 marker 不匹配，未发送信号"
+        group_managed = group_is_fully_managed(record)
+
+        def exited() -> bool:
+            if group_managed:
+                return not process_group_members(record)
+            return not record_may_be_running(record)
+
+        for stop_signal in (signal.SIGTERM, signal.SIGKILL):
+            if stop_signal == signal.SIGKILL:
+                verified = group_is_fully_managed(record) if group_managed else verify_record(record)
+                if not verified:
+                    return False, "进程身份已变化，未发送 SIGKILL"
+            if group_managed:
+                os.killpg(record.pgid, stop_signal)
+            else:
+                os.kill(record.autossh_pid, stop_signal)
+            deadline = time.monotonic() + timeout
+            while not exited():
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.2)
+            else:
+                return True, f"已发送 {stop_signal.name} 并确认退出"
     except ProcessLookupError:
         return True, "进程已退出"
-    except PermissionError as exc:
+    except OSError as exc:
         return False, redact_text(str(exc))
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if group_managed:
-            if not process_group_members(record):
-                return True, "已发送 SIGTERM，受管进程组已退出"
-        elif not verify_record(record):
-            return True, "已发送 SIGTERM 并退出"
-        await asyncio.sleep(0.2)
-
-    if group_managed:
-        if not process_group_members(record):
-            return True, "受管进程组已退出"
-        if not group_is_fully_managed(record):
-            return False, "进程组成员发生变化，未发送 SIGKILL"
-    elif not verify_record(record):
-        return False, "进程身份已变化，未发送 SIGKILL"
-    try:
-        if group_managed:
-            os.killpg(record.pgid, signal.SIGKILL)
-        else:
-            os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return True, "进程已退出"
-    except PermissionError as exc:
-        return False, redact_text(str(exc))
-    return True, "SIGTERM 超时，已发送 SIGKILL"
+    return False, "已发送 SIGKILL，尚未确认进程退出"
 
 
 def record_path(records_dir: Path, tunnel_id: str) -> Path:
@@ -294,7 +352,7 @@ def load_record(records_dir: Path, tunnel_id: str) -> ProcessRecord | None:
     try:
         with path.open(encoding="utf-8") as handle:
             return ProcessRecord.from_dict(json.load(handle))
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         return None
 
 

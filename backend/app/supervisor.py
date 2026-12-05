@@ -23,6 +23,7 @@ from .processes import (
     clear_log,
     conflict_in_log,
     delete_record,
+    find_profile_processes,
     find_ssh_pid,
     load_record,
     marker_for,
@@ -30,6 +31,8 @@ from .processes import (
     open_log,
     process_signature,
     read_log,
+    record_may_be_running,
+    recover_record,
     rotate_log,
     save_record,
     stop_record,
@@ -84,6 +87,7 @@ class TunnelSupervisor:
         self._active: set[str] = set()
         self._stopping: set[str] = set()
         self._retry_attempts: dict[str, int] = {}
+        self._auto_cleanup_attempts: dict[str, str] = {}
         self._tail_tasks: dict[str, asyncio.Task[None]] = {}
         self._watch_tasks: dict[str, asyncio.Task[None]] = {}
         self._post_start_tasks: set[asyncio.Task[None]] = set()
@@ -134,7 +138,11 @@ class TunnelSupervisor:
         )
 
     def statuses(self) -> list[TunnelStatus]:
-        return [self._status(tunnel) for tunnel in self.list_tunnels()]
+        tunnels = sorted(
+            self.list_tunnels(),
+            key=lambda tunnel: (tunnel.display_order, tunnel.created_at, tunnel.id),
+        )
+        return [self._status(tunnel) for tunnel in tunnels]
 
     def status(self, tunnel_id: str) -> TunnelStatus:
         return self._status(self._get_tunnel(tunnel_id))
@@ -232,23 +240,23 @@ class TunnelSupervisor:
             runtime = self._runtime(tunnel.id)
             runtime.updated_at = utc_now()
             record = load_record(self.settings.records_dir, tunnel.id)
-            if record is not None and verify_record(record):
-                self._records[tunnel.id] = record
-                self._active.add(tunnel.id)
-                self._process_fields(runtime, record)
-                try:
-                    started_at = datetime.fromisoformat(record.started_at)
-                    if started_at.tzinfo is None:
-                        started_at = started_at.replace(tzinfo=timezone.utc)
-                    runtime.started_at = started_at
-                except ValueError:
-                    runtime.started_at = utc_now()
-                runtime.state = "reconnecting"
-                runtime.activity = "已接管上次运行的 autossh，正在重新诊断"
-                self._start_tail(tunnel.id)
-            elif record is not None:
+            if record is not None and not self._record_is_live(record):
                 delete_record(self.settings.records_dir, tunnel.id)
                 runtime.activity = "发现失效的 PID 记录，已清除"
+                record = None
+            if record is None:
+                try:
+                    record = self._recover_local_record(tunnel)
+                except (OSError, ValueError) as exc:
+                    if not tunnel.manually_stopped and tunnel.auto_reconnect:
+                        self._active.add(tunnel.id)
+                    reason = str(exc) if isinstance(exc, ValueError) else "无法恢复本机 autossh 进程记录"
+                    self._wait_for_local_process(runtime, reason)
+                    continue
+                if record is not None:
+                    continue
+            else:
+                self._adopt_record(runtime, record)
             if tunnel.manually_stopped and not tunnel.auto_start:
                 runtime.activity = "自动连接已暂停，点击启动恢复"
             self._publish_runtime(tunnel.id)
@@ -259,6 +267,44 @@ class TunnelSupervisor:
                 self._set_manually_stopped(tunnel.id, False)
                 if tunnel.id not in self._records:
                     asyncio.create_task(self._auto_start(tunnel.id))
+
+    def _record_is_live(self, record: ProcessRecord) -> bool:
+        return verify_record(record) or record_may_be_running(record)
+
+    def _may_have_local_process(self, tunnel_id: str) -> bool:
+        record = self._records.get(tunnel_id)
+        if record is not None and self._record_is_live(record):
+            return True
+        try:
+            return bool(find_profile_processes(tunnel_id))
+        except OSError:
+            return True
+
+    def _adopt_record(self, runtime: RuntimeView, record: ProcessRecord) -> None:
+        self._records[record.tunnel_id] = record
+        self._active.add(record.tunnel_id)
+        self._process_fields(runtime, record)
+        try:
+            started_at = datetime.fromisoformat(record.started_at)
+            runtime.started_at = started_at if started_at.tzinfo else started_at.replace(tzinfo=timezone.utc)
+        except ValueError:
+            runtime.started_at = utc_now()
+        runtime.next_retry_at = None
+        self._start_tail(record.tunnel_id)
+        self._transition(runtime, "reconnecting", activity="已接管上次运行的 autossh，正在重新诊断")
+
+    def _recover_local_record(self, tunnel: Tunnel) -> ProcessRecord | None:
+        record = recover_record(
+            tunnel, self.diagnostics.find_autossh(), self.settings.logs_dir / f"{tunnel.id}.log"
+        )
+        if record is not None:
+            save_record(self.settings.records_dir, record)
+            self._adopt_record(self._runtime(tunnel.id), record)
+        return record
+
+    def _wait_for_local_process(self, runtime: RuntimeView, reason: str) -> None:
+        runtime.next_retry_at = utc_now() + timedelta(seconds=self.settings.monitor_interval)
+        self._transition(runtime, "reconnecting", error=reason, activity="等待重新核对本机 autossh")
 
     async def _auto_start(self, tunnel_id: str) -> None:
         try:
@@ -302,9 +348,14 @@ class TunnelSupervisor:
                     runtime=runtime.model_copy(deep=True),
                 )
             if record is not None:
+                if record_may_be_running(record):
+                    self._active.add(tunnel_id)
+                    self._wait_for_local_process(runtime, "暂时无法核对 autossh 进程")
+                    return StartResponse(started=False, message=runtime.activity, runtime=runtime.model_copy(deep=True))
                 self._clear_record(tunnel_id)
             if manual:
                 self._retry_attempts[tunnel_id] = 0
+                self._auto_cleanup_attempts.pop(tunnel_id, None)
             return await self._attempt_start(tunnel)
 
     async def _attempt_start(self, tunnel: Tunnel) -> StartResponse:
@@ -313,6 +364,13 @@ class TunnelSupervisor:
         self._active.add(tunnel_id)
         runtime.external_tunnel = False
         runtime.next_retry_at = None
+        try:
+            if self._recover_local_record(tunnel) is not None:
+                return StartResponse(started=False, message=runtime.activity, runtime=runtime.model_copy(deep=True))
+        except (OSError, ValueError) as exc:
+            reason = str(exc) if isinstance(exc, ValueError) else "无法恢复本机 autossh 进程记录"
+            self._wait_for_local_process(runtime, reason)
+            return StartResponse(started=False, message=reason, runtime=runtime.model_copy(deep=True))
         self._transition(runtime, "starting", activity="正在执行启动前检查")
         try:
             snapshot = await self.diagnostics.run(tunnel)
@@ -402,9 +460,10 @@ class TunnelSupervisor:
 
         if snapshot.remote_listener.found:
             self._unmanaged_listener(tunnel, snapshot)
+            await self._auto_clean_conflict(tunnel, snapshot)
             return StartResponse(
                 started=False,
-                message=runtime.last_error or "远端端口已被非受管会话占用",
+                message=runtime.last_error or runtime.activity or "远端端口已被非受管会话占用",
                 runtime=runtime.model_copy(deep=True),
             )
 
@@ -434,6 +493,44 @@ class TunnelSupervisor:
             message="autossh 已启动，正在建立隧道",
             runtime=runtime.model_copy(deep=True),
         )
+
+    async def _auto_clean_conflict(self, tunnel: Tunnel, snapshot: DiagnosticSnapshot) -> None:
+        runtime = self._runtime(tunnel.id)
+        if (
+            not tunnel.auto_clean_conflict
+            or not tunnel.auto_reconnect
+            or tunnel.manually_stopped
+            or self._shutdown
+            or runtime.state != "port_conflict"
+            or tunnel.id in self._records
+            or self._may_have_local_process(tunnel.id)
+        ):
+            return
+        previous = self._auto_cleanup_attempts.get(tunnel.id)
+        if previous is not None:
+            self._transition(
+                runtime, "port_conflict", error=previous,
+                activity="本轮已尝试自动清理，等待端口释放；核对后可点击启动重新授权一次",
+            )
+            return
+        self._auto_cleanup_attempts[tunnel.id] = (
+            "本轮自动清理已尝试，端口仍被占用；请检查其他自动重连客户端或手工处理"
+        )
+        self._transition(runtime, "port_conflict", activity="已授权自动清理，正在通过 SSH 核对远端会话")
+        try:
+            await self.conflicts.auto_clean(tunnel, snapshot.remote_listener)
+        except (ConflictError, OSError) as exc:
+            message = f"自动清理未完成：{redact_text(str(exc), 800)}"
+            self._auto_cleanup_attempts[tunnel.id] = message
+            self._transition(
+                runtime, "port_conflict", error=message,
+                activity="未确认端口释放，将继续退避检查，不重复终止会话",
+            )
+            return
+        runtime.last_error = None
+        runtime.conflict = None
+        runtime.next_retry_at = utc_now()
+        self._transition(runtime, "reconnecting", activity="已安全发送 SIGTERM，等待端口释放后自动重连")
 
     def _unmanaged_listener(self, tunnel: Tunnel, snapshot: DiagnosticSnapshot) -> None:
         runtime = self._runtime(tunnel.id)
@@ -742,7 +839,7 @@ class TunnelSupervisor:
         self, tunnel_id: str, record: ProcessRecord
     ) -> tuple[bool, str]:
         ok, message = await stop_record(record)
-        if ok or not verify_record(record):
+        if ok:
             self._clear_record(tunnel_id)
         runtime = self._runtime(tunnel_id)
         self._process_fields(runtime, self._records.get(tunnel_id))
@@ -783,9 +880,8 @@ class TunnelSupervisor:
     async def suspend_for_config_change(self, tunnel_id: str) -> None:
         self._get_tunnel(tunnel_id)
         async with self._lock(tunnel_id):
-            record = self._records.get(tunnel_id)
-            if record is not None and verify_record(record):
-                raise TunnelBusyError("请先停止该隧道再修改或删除配置")
+            if self._may_have_local_process(tunnel_id):
+                raise TunnelBusyError("请先确认该隧道已停止，再修改或删除配置")
             self._active.discard(tunnel_id)
             runtime = self._runtime(tunnel_id)
             runtime.next_retry_at = None
@@ -862,6 +958,8 @@ class TunnelSupervisor:
                     self._transition(runtime, "connected", activity="诊断通过")
                 else:
                     await self._terminate_for_conflict(tunnel, record)
+            elif record is not None and record_may_be_running(record):
+                self._wait_for_local_process(runtime, "暂时无法核对 autossh 进程")
             elif snapshot.remote_listener.found:
                 self._unmanaged_listener(tunnel, snapshot)
             else:
@@ -892,9 +990,8 @@ class TunnelSupervisor:
     async def preview_conflict(self, tunnel_id: str) -> ConflictPreview:
         async with self._lock(tunnel_id):
             tunnel = self._get_tunnel(tunnel_id)
-            record = self._records.get(tunnel_id)
-            if record is not None and verify_record(record):
-                raise ConflictError("AutoSSH Desk 管理的 autossh 仍在运行，请先停止后再检查远端残留")
+            if self._may_have_local_process(tunnel_id):
+                raise ConflictError("请先确认本机 autossh 已停止，再检查远端残留")
             return await self.conflicts.preview(tunnel)
 
     async def clean_conflict(
@@ -902,9 +999,8 @@ class TunnelSupervisor:
     ) -> tuple[RemoteListener, str]:
         async with self._lock(tunnel_id):
             tunnel = self._get_tunnel(tunnel_id)
-            record = self._records.get(tunnel_id)
-            if record is not None and verify_record(record):
-                raise ConflictError("AutoSSH Desk 管理的 autossh 仍在运行，不能清理远端会话")
+            if self._may_have_local_process(tunnel_id):
+                raise ConflictError("请先确认本机 autossh 已停止，再清理远端会话")
             listener, message = await self.conflicts.clean(
                 tunnel, request.fingerprint, request.confirm
             )
@@ -941,6 +1037,7 @@ class TunnelSupervisor:
         self._stopping.discard(tunnel_id)
         self._runtimes.pop(tunnel_id, None)
         self._retry_attempts.pop(tunnel_id, None)
+        self._auto_cleanup_attempts.pop(tunnel_id, None)
         self._stop_tail(tunnel_id)
 
     def _clear_record(self, tunnel_id: str) -> None:
@@ -1049,6 +1146,9 @@ class TunnelSupervisor:
             record = self._records.get(tunnel_id)
             if record is not None:
                 if not verify_record(record):
+                    if record_may_be_running(record):
+                        self._wait_for_local_process(runtime, "暂时无法核对 autossh 进程")
+                        return
                     self._handle_process_exit(tunnel_id, record, -1)
                     return
                 if (
@@ -1063,6 +1163,7 @@ class TunnelSupervisor:
                     stable_seconds = (utc_now() - runtime.stable_since).total_seconds()
                     if stable_seconds >= 60:
                         self._retry_attempts[tunnel_id] = 0
+                        self._auto_cleanup_attempts.pop(tunnel_id, None)
                 return
 
             if runtime.external_tunnel:

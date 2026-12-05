@@ -25,6 +25,7 @@ interface FormState {
   connect_timeout: string;
   auto_reconnect: boolean;
   auto_start: boolean;
+  auto_clean_conflict: boolean;
 }
 
 const emptyForm: FormState = {
@@ -41,6 +42,7 @@ const emptyForm: FormState = {
   connect_timeout: "10",
   auto_reconnect: true,
   auto_start: false,
+  auto_clean_conflict: false,
 };
 
 function formFromTunnel(tunnel: Tunnel | null): FormState {
@@ -59,6 +61,7 @@ function formFromTunnel(tunnel: Tunnel | null): FormState {
     connect_timeout: String(tunnel.connect_timeout),
     auto_reconnect: tunnel.auto_reconnect,
     auto_start: tunnel.auto_start,
+    auto_clean_conflict: tunnel.auto_clean_conflict ?? false,
   };
 }
 
@@ -79,11 +82,13 @@ function FormSwitch({
   onCheckedChange,
   label,
   description,
+  disabled = false,
 }: {
   checked: boolean;
   onCheckedChange: (value: boolean) => void;
   label: string;
   description: string;
+  disabled?: boolean;
 }) {
   return (
     <div className="flex items-center justify-between rounded-xl border border-[#e0e5dc] bg-white px-4 py-3.5">
@@ -92,9 +97,11 @@ function FormSwitch({
         <div className="mt-0.5 text-xs text-[#7b887f]">{description}</div>
       </div>
       <Switch.Root
+        aria-label={label}
         checked={checked}
+        disabled={disabled}
         onCheckedChange={onCheckedChange}
-        className="relative h-6 w-11 shrink-0 rounded-full bg-[#d5ddd5] transition data-[state=checked]:bg-[#3d7652]"
+        className="relative h-6 w-11 shrink-0 rounded-full bg-[#d5ddd5] transition data-[state=checked]:bg-[#3d7652] disabled:opacity-50"
       >
         <Switch.Thumb className="block h-5 w-5 translate-x-0.5 rounded-full bg-white shadow-sm transition-transform data-[state=checked]:translate-x-[22px]" />
       </Switch.Root>
@@ -106,20 +113,29 @@ export function TunnelFormDialog({ open, tunnel, onOpenChange, onSubmit }: Props
   const [form, setForm] = useState<FormState>(() => formFromTunnel(tunnel));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [cleanupConfirmed, setCleanupConfirmed] = useState(false);
 
   useEffect(() => {
     if (open) {
       setForm(formFromTunnel(tunnel));
       setError(null);
+      setCleanupConfirmed(tunnel?.auto_clean_conflict ?? false);
     }
   }, [open, tunnel]);
 
   const update = <K extends keyof FormState>(key: K, value: FormState[K]) => {
     setForm((current) => ({ ...current, [key]: value }));
+    if (["auto_clean_conflict", "ssh_target", "ssh_port", "identity_file", "remote_bind_host", "remote_port"].includes(key)) {
+      setCleanupConfirmed(false);
+    }
   };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    if (form.auto_clean_conflict && !cleanupConfirmed) {
+      setError("请先确认独占远端端口并授权自动清理");
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -137,6 +153,7 @@ export function TunnelFormDialog({ open, tunnel, onOpenChange, onSubmit }: Props
         connect_timeout: Number(form.connect_timeout),
         auto_reconnect: form.auto_reconnect,
         auto_start: form.auto_start,
+        auto_clean_conflict: form.auto_clean_conflict,
       });
       onOpenChange(false);
     } catch (submitError) {
@@ -322,6 +339,32 @@ export function TunnelFormDialog({ open, tunnel, onOpenChange, onSubmit }: Props
                 description="打开 AutoSSH Desk 时立即尝试连接"
               />
             </div>
+            <div className="mt-3">
+              <FormSwitch
+                checked={form.auto_clean_conflict}
+                disabled={!form.auto_reconnect && !form.auto_clean_conflict}
+                onCheckedChange={(value) => update("auto_clean_conflict", value)}
+                label="自动清理端口冲突"
+                description="仅随自动重连生效：经 SSH 核对后向唯一占用会话发送 SIGTERM"
+              />
+            </div>
+            {form.auto_clean_conflict ? (
+              <div className="mt-3 rounded-xl border border-[#ead7b3] bg-[#fff9ec] px-4 py-3 text-xs leading-5 text-[#82632c]">
+                <p>
+                  仅用于本隧道独占的远端端口。这不是根据 TCP 可达性判断残留；其他服务、交互会话、共享监听或身份不明时拒绝清理。
+                  每轮故障最多自动执行一次，防止与其他自动重连客户端互相争抢。
+                </p>
+                <label className="mt-2 flex items-start gap-2 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={cleanupConfirmed}
+                    onChange={(event) => setCleanupConfirmed(event.target.checked)}
+                    className="mt-1 accent-[#82632c]"
+                  />
+                  我确认此远端端口由本隧道独占，授权自动终止占用它的 SSH 会话
+                </label>
+              </div>
+            ) : null}
           </section>
 
           {error ? (
@@ -345,7 +388,7 @@ export function TunnelFormDialog({ open, tunnel, onOpenChange, onSubmit }: Props
             </button>
             <button
               type="submit"
-              disabled={saving}
+              disabled={saving || (form.auto_clean_conflict && !cleanupConfirmed)}
               className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#244e37] px-5 text-sm font-medium text-white shadow-sm transition hover:bg-[#1c412d] disabled:opacity-60"
             >
               {saving ? <LoaderCircle size={15} className="animate-spin" /> : null}

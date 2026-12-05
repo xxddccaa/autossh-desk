@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from .models import Base, Tunnel
@@ -23,6 +23,7 @@ DEFAULT_TUNNEL = {
     "connect_timeout": 10,
     "auto_reconnect": True,
     "auto_start": False,
+    "auto_clean_conflict": False,
 }
 
 
@@ -37,19 +38,34 @@ class Database:
         self.session_factory = sessionmaker(
             bind=self.engine, expire_on_commit=False, class_=Session
         )
-        Base.metadata.create_all(self.engine)
         with self.engine.begin() as connection:
-            columns = connection.exec_driver_sql("PRAGMA table_info(tunnels)").all()
-            if not any(column[1] == "manually_stopped" for column in columns):
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            columns = {column[1] for column in connection.exec_driver_sql("PRAGMA table_info(tunnels)")}
+            if not columns:
+                Base.metadata.create_all(connection)
+                connection.execute(insert(Tunnel).values(**DEFAULT_TUNNEL))
+            if columns and "manually_stopped" not in columns:
                 connection.exec_driver_sql(
                     "ALTER TABLE tunnels ADD COLUMN manually_stopped BOOLEAN NOT NULL DEFAULT 0"
                 )
+            if columns and "auto_clean_conflict" not in columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE tunnels ADD COLUMN auto_clean_conflict BOOLEAN NOT NULL DEFAULT 0"
+                )
+            if columns and "display_order" not in columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE tunnels ADD COLUMN display_order INTEGER NOT NULL DEFAULT 0"
+                )
+                connection.exec_driver_sql(
+                    "WITH ordered AS ("
+                    "  SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, id) - 1 AS position"
+                    "  FROM tunnels"
+                    ") UPDATE tunnels SET display_order = ("
+                    "  SELECT position FROM ordered WHERE ordered.id = tunnels.id"
+                    ")"
+                )
         if path.exists():
             os.chmod(path, 0o600)
-        with self.session_factory() as session:
-            if session.scalar(select(Tunnel.id).limit(1)) is None:
-                session.add(Tunnel(**DEFAULT_TUNNEL))
-                session.commit()
 
     def session(self) -> Session:
         return self.session_factory()

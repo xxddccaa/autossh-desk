@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.app.conflict import ConflictError
 from backend.app.diagnostics import CommandResult, DiagnosticSnapshot
 from backend.app.main import create_app
 from backend.app.models import Tunnel
@@ -760,3 +761,250 @@ def test_background_monitor_reconnects_without_clicks(test_settings, monkeypatch
         assert connected.wait(2), "故障消失后未自动恢复连接"
         assert len(connection.spawned) == 1
         assert connection.supervisor.status(connection.tunnel_id).runtime.managed is True
+
+
+@pytest.fixture
+def automatic_cleanup(connection, monkeypatch):
+    cleanup = SimpleNamespace(
+        listener=snapshot("conflict").remote_listener,
+        tcp_ok=True,
+        identity="Sat Nov 14 03:00:00 2026",
+        exit_code=0,
+        release=True,
+        commands=[],
+        attempts=[],
+    )
+
+    async def remote_listener(_tunnel):
+        return cleanup.listener, None
+
+    async def end_to_end(_tunnel):
+        return cleanup.tcp_ok, "测试监听探测"
+
+    async def run_remote(_tunnel, command, timeout=12):
+        cleanup.commands.append(command)
+        if command.startswith("LC_ALL=C ps -o lstart="):
+            return CommandResult(0, cleanup.identity, "")
+        assert command.startswith("set -eu;")
+        cleanup.attempts.append(command)
+        if cleanup.exit_code == 0 and cleanup.release:
+            connection.state = "free"
+        return CommandResult(cleanup.exit_code, "", "")
+
+    monkeypatch.setattr(connection.supervisor.diagnostics, "remote_listener", remote_listener)
+    monkeypatch.setattr(connection.supervisor.diagnostics, "end_to_end", end_to_end)
+    monkeypatch.setattr(connection.supervisor.diagnostics, "run_remote", run_remote)
+    return cleanup
+
+
+@pytest.mark.parametrize("tcp_ok", [False, True])
+def test_authorized_conflict_cleanup_reconnects_after_verifying_release(
+    client, connection, automatic_cleanup, tcp_ok
+):
+    automatic_cleanup.tcp_ok = tcp_ok
+    tunnel_id = connection.tunnel_id
+    client.patch(f"/api/tunnels/{tunnel_id}", json={"auto_clean_conflict": True})
+    response = client.post(f"/api/tunnels/{tunnel_id}/start")
+    assert response.status_code == 200
+    assert response.json()["runtime"]["state"] == "reconnecting"
+    assert response.json()["runtime"]["remote_listener"]["found"] is True
+    assert len(automatic_cleanup.attempts) == 1
+    assert "expected_start=" in automatic_cleanup.attempts[0]
+    assert connection.spawned == []
+    monitor(client, connection)
+    assert len(connection.spawned) == 1
+    monitor(client, connection)
+    assert connection.supervisor.status(tunnel_id).runtime.state == "connected"
+    assert len(automatic_cleanup.attempts) == 1
+    assert connection.supervisor.conflicts._previews == {}
+
+
+@pytest.mark.parametrize("pause", ["not_authorized", "disabled", "manual_stop"])
+def test_automatic_cleanup_respects_authorization_and_pause(
+    client, connection, automatic_cleanup, pause
+):
+    tunnel_id = connection.tunnel_id
+    client.patch(f"/api/tunnels/{tunnel_id}", json={
+        "auto_clean_conflict": pause != "not_authorized",
+        "auto_reconnect": pause != "disabled",
+    })
+    if pause == "manual_stop":
+        client.post(f"/api/tunnels/{tunnel_id}/stop")
+    else:
+        client.post(f"/api/tunnels/{tunnel_id}/start")
+    monitor(client, connection, force=True)
+    client.portal.call(connection.supervisor._monitor_idle, tunnel_id)
+    tunnel = connection.supervisor._get_tunnel(tunnel_id)
+    with pytest.raises(ConflictError):
+        client.portal.call(connection.supervisor.conflicts.auto_clean, tunnel, automatic_cleanup.listener)
+    assert automatic_cleanup.commands == []
+
+
+@pytest.mark.parametrize("failure", ["ssh_transient", "auth_error", "unknown_probe", "listener_error"])
+def test_automatic_cleanup_requires_successful_preflight(
+    client, connection, automatic_cleanup, failure
+):
+    tunnel_id = connection.tunnel_id
+    client.patch(f"/api/tunnels/{tunnel_id}", json={"auto_clean_conflict": True})
+    connection.state = failure
+    client.post(f"/api/tunnels/{tunnel_id}/start")
+    assert automatic_cleanup.commands == []
+
+
+@pytest.mark.parametrize("reason", ["changed_pid", "multiple_pids", "other_service", "unknown_tcp", "missing_identity"])
+def test_automatic_cleanup_rejects_unsafe_or_changed_candidates(
+    client, connection, automatic_cleanup, reason
+):
+    tunnel_id = connection.tunnel_id
+    client.patch(f"/api/tunnels/{tunnel_id}", json={"auto_clean_conflict": True})
+    if reason == "changed_pid":
+        automatic_cleanup.listener.pids = [789]
+        automatic_cleanup.listener.processes[0]["pid"] = 789
+        automatic_cleanup.listener.raw = automatic_cleanup.listener.raw.replace("456", "789")
+    elif reason == "multiple_pids":
+        automatic_cleanup.listener.pids.append(789)
+    elif reason == "other_service":
+        automatic_cleanup.listener.processes[0]["is_sshd"] = False
+    elif reason == "unknown_tcp":
+        automatic_cleanup.tcp_ok = None
+    else:
+        automatic_cleanup.identity = ""
+    client.post(f"/api/tunnels/{tunnel_id}/start")
+    monitor(client, connection, force=True)
+    runtime = connection.supervisor.status(tunnel_id).runtime
+    assert runtime.state == "port_conflict"
+    assert runtime.next_retry_at is not None
+    assert automatic_cleanup.attempts == []
+    assert connection.spawned == []
+    assert connection.supervisor.conflicts._previews == {}
+
+
+def test_automatic_cleanup_rechecks_process_identity_after_preview(
+    client, connection, automatic_cleanup, monkeypatch
+):
+    client.patch(f"/api/tunnels/{connection.tunnel_id}", json={"auto_clean_conflict": True})
+    original = connection.supervisor.diagnostics.run_remote
+
+    async def changed_process(tunnel, command, timeout=12):
+        result = await original(tunnel, command, timeout)
+        if command.startswith("LC_ALL=C ps -o lstart="):
+            automatic_cleanup.listener.processes[0]["args"] = "sshd: tester@pts/0"
+        return result
+
+    monkeypatch.setattr(connection.supervisor.diagnostics, "run_remote", changed_process)
+    client.post(f"/api/tunnels/{connection.tunnel_id}/start")
+    assert automatic_cleanup.attempts == []
+
+
+@pytest.mark.parametrize("exit_code", [0, 46, 124])
+def test_automatic_cleanup_does_not_repeatedly_kill_a_contested_session(
+    client, connection, automatic_cleanup, exit_code
+):
+    automatic_cleanup.exit_code = exit_code
+    automatic_cleanup.release = False
+    tunnel_id = connection.tunnel_id
+    client.patch(f"/api/tunnels/{tunnel_id}", json={"auto_clean_conflict": True})
+    client.post(f"/api/tunnels/{tunnel_id}/start")
+    for _ in range(5):
+        monitor(client, connection, force=True)
+    assert len(automatic_cleanup.attempts) == 1
+    assert connection.spawned == []
+    assert connection.supervisor.status(tunnel_id).runtime.state == "port_conflict"
+    client.post(f"/api/tunnels/{tunnel_id}/start")
+    assert len(automatic_cleanup.attempts) == 2
+
+
+def test_stable_connection_rearms_automatic_cleanup(
+    client, connection, automatic_cleanup, clock
+):
+    supervisor = connection.supervisor
+    tunnel_id = connection.tunnel_id
+    client.patch(f"/api/tunnels/{tunnel_id}", json={"auto_clean_conflict": True})
+    client.post(f"/api/tunnels/{tunnel_id}/start")
+    monitor(client, connection)
+    monitor(client, connection)
+    assert tunnel_id in supervisor._auto_cleanup_attempts
+    clock.now += timedelta(seconds=61)
+    monitor(client, connection)
+    assert tunnel_id not in supervisor._auto_cleanup_attempts
+    connection.state = "conflict"
+    record = supervisor._records[tunnel_id]
+    client.portal.call(supervisor._handle_process_exit, tunnel_id, record, 255)
+    monitor(client, connection, force=True)
+    assert len(automatic_cleanup.attempts) == 2
+
+
+def test_automatic_cleanup_never_runs_while_a_managed_process_is_tracked(
+    client, connection, automatic_cleanup
+):
+    tunnel_id = connection.tunnel_id
+    client.patch(f"/api/tunnels/{tunnel_id}", json={"auto_clean_conflict": True})
+    supervisor = connection.supervisor
+    supervisor._records[tunnel_id] = connection.make_record()
+    supervisor._runtime(tunnel_id).state = "port_conflict"
+    client.portal.call(
+        supervisor._auto_clean_conflict, supervisor._get_tunnel(tunnel_id), snapshot("conflict")
+    )
+    assert automatic_cleanup.commands == []
+
+
+def test_background_monitor_cleans_authorized_conflict_without_clicks(test_settings, monkeypatch):
+    app = create_app(replace(test_settings, monitor_interval=0.01))
+    connection = stub_connection(app, monkeypatch)
+    with app.state.database.session() as session:
+        session.get(Tunnel, connection.tunnel_id).auto_clean_conflict = True
+        session.commit()
+    cleanups = []
+    connected = Event()
+    original_publish = app.state.broker.publish
+
+    async def clean(tunnel, listener):
+        cleanups.append(tunnel.id)
+        connection.state = "free"
+        return listener, "测试清理完成"
+
+    def publish(event):
+        original_publish(event)
+        if event.get("runtime", {}).get("state") == "connected":
+            connected.set()
+
+    monkeypatch.setattr(app.state.broker, "publish", publish)
+    monkeypatch.setattr(connection.supervisor.conflicts, "auto_clean", clean)
+    with TestClient(app):
+        assert connected.wait(3), "授权清理后未自动恢复连接"
+        assert len(cleanups) == 1
+        assert len(connection.spawned) == 1
+
+
+def test_automatic_cleanup_and_background_start_are_serialized(client, connection, monkeypatch):
+    supervisor = connection.supervisor
+    tunnel_id = connection.tunnel_id
+    client.patch(f"/api/tunnels/{tunnel_id}", json={"auto_clean_conflict": True})
+
+    async def exercise():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        calls = []
+
+        async def slow_clean(_tunnel, listener):
+            calls.append(listener)
+            entered.set()
+            await release.wait()
+            connection.state = "free"
+            return listener, "测试清理完成"
+
+        monkeypatch.setattr(supervisor.conflicts, "auto_clean", slow_clean)
+        starting = asyncio.create_task(supervisor.start_tunnel(tunnel_id))
+        await entered.wait()
+        retry = asyncio.create_task(supervisor._monitor_tunnel(tunnel_id, force=True))
+        await asyncio.sleep(0)
+        try:
+            assert not retry.done()
+            assert connection.spawned == []
+        finally:
+            release.set()
+            await asyncio.gather(starting, retry)
+        assert len(calls) == 1
+        assert len(connection.spawned) == 1
+
+    client.portal.call(exercise)

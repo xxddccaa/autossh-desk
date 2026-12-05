@@ -2,7 +2,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   AlertCircle,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   Bell,
   BellOff,
   Check,
@@ -12,11 +14,13 @@ import {
   Clock3,
   Copy,
   Globe2,
+  GripVertical,
   Info,
   KeyRound,
   Layers3,
   LoaderCircle,
   Network,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -34,7 +38,6 @@ import {
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -44,9 +47,11 @@ import { DeleteDialog } from "./components/DeleteDialog";
 import { RemoteSetupPanel } from "./components/RemoteSetupPanel";
 import { StatusBadge, StatusDot } from "./components/StatusBadge";
 import { TunnelFormDialog } from "./components/TunnelFormDialog";
+import { TunnelRenameDialog } from "./components/TunnelRenameDialog";
 import { useLiveEvents } from "./hooks/useLiveEvents";
 import {
   api,
+  ApiError,
   type CheckResult,
   type CheckState,
   type Tunnel,
@@ -68,6 +73,10 @@ interface ToastState {
   id: number;
   tone: "success" | "error" | "info";
   message: string;
+}
+
+function tunnelHref(id: string): string {
+  return `#/tunnels/${encodeURIComponent(id)}`;
 }
 
 function useClock(): number {
@@ -161,16 +170,53 @@ function InfoCell({
 function Sidebar({
   statuses,
   selectedId,
-  onSelect,
   onCreate,
+  onSaveOrder,
   autosshPath,
 }: {
   statuses: TunnelStatus[];
   selectedId: string | null;
-  onSelect: (id: string) => void;
   onCreate: () => void;
+  onSaveOrder: (ids: string[]) => Promise<void>;
   autosshPath: string | null | undefined;
 }) {
+  const [draftOrder, setDraftOrder] = useState<string[] | null>(null);
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [savingOrder, setSavingOrder] = useState(false);
+  const [sortError, setSortError] = useState<string | null>(null);
+  const statusesById = new Map(statuses.map((item) => [item.tunnel.id, item]));
+  const visibleStatuses = draftOrder
+    ? draftOrder.map((id) => statusesById.get(id)).filter((item) => item !== undefined)
+    : statuses;
+
+  const move = (id: string, targetId: string | undefined) => {
+    setDraftOrder((current) => {
+      if (!current || savingOrder || !targetId) return current;
+      const from = current.indexOf(id);
+      const to = current.indexOf(targetId);
+      if (from < 0 || to < 0 || from === to) return current;
+      const reordered = [...current];
+      reordered.splice(from, 1);
+      reordered.splice(to, 0, id);
+      return reordered;
+    });
+  };
+
+  const saveOrder = async () => {
+    if (!draftOrder || savingOrder) return;
+    setSavingOrder(true);
+    setSortError(null);
+    try {
+      await onSaveOrder(draftOrder);
+      setDraftOrder(null);
+    } catch (error) {
+      setSortError(error instanceof Error ? error.message : "保存顺序失败");
+      if (error instanceof ApiError && error.status === 409) setDraftOrder(null);
+    } finally {
+      setSavingOrder(false);
+    }
+  };
+
   const connected = statuses.filter((item) => item.runtime.state === "connected").length;
   const attention = statuses.filter((item) =>
     ["port_conflict", "error", "ssh_unreachable", "target_unreachable"].includes(
@@ -201,46 +247,134 @@ function Sidebar({
         <Plus size={16} strokeWidth={2.5} /> 新增隧道
       </button>
 
-      <div className="mt-6 flex items-center justify-between px-2 text-[11px] font-medium tracking-[0.08em] text-[#8ca097] uppercase">
-        <span>隧道</span>
-        <span>{statuses.length}</span>
-      </div>
-
-      <div className="scrollbar-thin mt-3 flex-1 space-y-2 overflow-y-auto">
-        {statuses.map((item) => {
-          const active = selectedId === item.tunnel.id;
-          return (
+      <div className="mt-6 flex min-h-7 items-center justify-between gap-2 px-2 text-[11px] font-medium tracking-[0.08em] text-[#8ca097] uppercase">
+        <span>隧道 <span className="ml-1">{statuses.length}</span></span>
+        {draftOrder ? (
+          <div className="flex gap-1.5">
             <button
               type="button"
-              key={item.tunnel.id}
-              onClick={() => onSelect(item.tunnel.id)}
-              className={`group w-full rounded-2xl border px-3.5 py-3.5 text-left transition ${
-                active
-                  ? "border-white/10 bg-white/[0.09] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
-                  : "border-transparent hover:border-white/[0.06] hover:bg-white/[0.045]"
-              }`}
+              disabled={savingOrder}
+              onClick={() => {
+                setDraftOrder(null);
+                setSortError(null);
+              }}
+              className="rounded-md px-2 py-1 text-[#c5d6cb] hover:bg-white/10 disabled:opacity-50"
             >
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <StatusDot state={item.runtime.state} />
-                  <span className="truncate text-sm font-semibold text-[#f0f6f1]">
-                    {item.tunnel.name}
-                  </span>
-                </div>
-                <ChevronRight
-                  size={14}
-                  className={`shrink-0 transition ${active ? "text-[#b8d5c2]" : "text-[#52675c] group-hover:text-[#8ca097]"}`}
-                />
-              </div>
-              <div className="mt-2 flex items-center gap-1.5 pl-[20px] font-mono text-[10px] text-[#8da197]">
-                <span className="truncate">{item.tunnel.ssh_target}</span>
-                <span className="text-[#52685d]">/</span>
-                <span>:{item.tunnel.remote_port}</span>
-              </div>
-              <div className="mt-2 pl-[20px]">
-                <StatusBadge state={item.runtime.state} compact />
-              </div>
+              取消
             </button>
+            <button
+              type="button"
+              disabled={savingOrder}
+              onClick={() => void saveOrder()}
+              className="rounded-md bg-[#d8f2d2] px-2 py-1 font-semibold text-[#1e402a] hover:bg-[#e1f6dc] disabled:opacity-50"
+            >
+              {savingOrder ? "保存中" : "保存"}
+            </button>
+          </div>
+        ) : statuses.length > 1 ? (
+          <button
+            type="button"
+            onClick={() => {
+              setSortError(null);
+              setDraftOrder(statuses.map((item) => item.tunnel.id));
+            }}
+            className="rounded-md px-2 py-1 text-[#c5d6cb] hover:bg-white/10"
+          >
+            调整顺序
+          </button>
+        ) : null}
+      </div>
+      {sortError ? <p role="alert" className="mt-2 px-2 text-xs text-[#ffbdac]">{sortError}</p> : null}
+
+      <div className="scrollbar-thin mt-3 flex-1 space-y-2 overflow-y-auto">
+        {visibleStatuses.map((item, index) => {
+          const { id, name } = item.tunnel;
+          const active = selectedId === id;
+          return (
+            <div
+              key={id}
+              className="flex items-center gap-1"
+              onDragOver={(event) => {
+                if (draggedId && !savingOrder) {
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = "move";
+                }
+              }}
+              onDrop={(event) => {
+                if (!draggedId) return;
+                event.preventDefault();
+                move(draggedId, id);
+                setDraggedId(null);
+              }}
+            >
+              {draftOrder ? (
+                <span
+                  draggable={!savingOrder}
+                  aria-label={`拖动 ${name}`}
+                  title={`拖动 ${name}`}
+                  onDragStart={(event) => {
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData("text/plain", id);
+                    setDraggedId(id);
+                  }}
+                  onDragEnd={() => setDraggedId(null)}
+                  className="shrink-0 cursor-grab rounded-md p-0.5 text-[#b1c9ba] hover:bg-white/10 active:cursor-grabbing"
+                >
+                  <GripVertical size={16} />
+                </span>
+              ) : null}
+              <a
+                href={tunnelHref(id)}
+                draggable={false}
+                aria-current={active ? "page" : undefined}
+                className={`group min-w-0 flex-1 rounded-2xl border px-3.5 py-3.5 text-left transition ${
+                  active
+                    ? "border-white/10 bg-white/[0.09] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
+                    : "border-transparent hover:border-white/[0.06] hover:bg-white/[0.045]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <StatusDot state={item.runtime.state} />
+                    <span className="truncate text-sm font-semibold text-[#f0f6f1]">{name}</span>
+                  </div>
+                  <ChevronRight
+                    size={14}
+                    className={`shrink-0 transition ${active ? "text-[#b8d5c2]" : "text-[#52675c] group-hover:text-[#8ca097]"}`}
+                  />
+                </div>
+                <div className="mt-2 flex items-center gap-1.5 pl-[20px] font-mono text-[10px] text-[#8da197]">
+                  <span className="truncate">{item.tunnel.ssh_target}</span>
+                  <span className="text-[#52685d]">/</span>
+                  <span>:{item.tunnel.remote_port}</span>
+                </div>
+                <div className="mt-2 pl-[20px]">
+                  <StatusBadge state={item.runtime.state} compact />
+                </div>
+              </a>
+              {draftOrder ? (
+                <div className="flex shrink-0 flex-col gap-1 text-[#c5d6cb]">
+                  <button
+                    type="button"
+                    aria-label={`上移 ${name}`}
+                    disabled={savingOrder || index === 0}
+                    onClick={() => move(id, visibleStatuses[index - 1]?.tunnel.id)}
+                    className="rounded-md p-1 hover:bg-white/10 disabled:opacity-30"
+                  >
+                    <ArrowUp size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`下移 ${name}`}
+                    disabled={savingOrder || index === visibleStatuses.length - 1}
+                    onClick={() => move(id, visibleStatuses[index + 1]?.tunnel.id)}
+                    className="rounded-md p-1 hover:bg-white/10 disabled:opacity-30"
+                  >
+                    <ArrowDown size={14} />
+                  </button>
+                </div>
+              ) : null}
+            </div>
           );
         })}
         {statuses.length === 0 ? (
@@ -275,7 +409,7 @@ function Sidebar({
   );
 }
 
-function EmptyState({ onCreate }: { onCreate: () => void }) {
+function EmptyState({ onCreate, onReturn }: { onCreate: () => void; onReturn?: () => void }) {
   return (
     <div className="flex min-h-[calc(100vh-48px)] items-center justify-center">
       <div className="max-w-md text-center">
@@ -283,17 +417,19 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
           <Layers3 size={28} />
         </div>
         <h2 className="mt-5 text-2xl font-semibold tracking-[-0.03em] text-[#1e3126]">
-          建立第一条反向隧道
+          {onReturn ? "隧道不存在或已删除" : "建立第一条反向隧道"}
         </h2>
-        <p className="mt-2 text-sm leading-6 text-[#728078]">
-          配置 SSH 端点、远端监听端口与目标服务，AutoSSH Desk 会负责启动检查和进程管理。
-        </p>
+        {!onReturn ? (
+          <p className="mt-2 text-sm leading-6 text-[#728078]">
+            配置 SSH 端点、远端监听端口与目标服务，AutoSSH Desk 会负责启动检查和进程管理。
+          </p>
+        ) : null}
         <button
           type="button"
-          onClick={onCreate}
+          onClick={onReturn ?? onCreate}
           className="mt-6 inline-flex h-11 items-center gap-2 rounded-xl bg-[#244e37] px-5 text-sm font-semibold text-white"
         >
-          <Plus size={16} /> 新增隧道
+          {onReturn ? "返回首页" : <><Plus size={16} /> 新增隧道</>}
         </button>
       </div>
     </div>
@@ -303,15 +439,13 @@ function EmptyState({ onCreate }: { onCreate: () => void }) {
 export default function App() {
   const queryClient = useQueryClient();
   const now = useClock();
-  const [selectedId, setSelectedId] = useState<string | null>(() =>
-    window.localStorage.getItem("autossh-desk.selectedTunnel") ??
-      window.localStorage.getItem("wikitunnel.selectedTunnel"),
-  );
+  const [tunnelHash, setTunnelHash] = useState(() => window.location.hash);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editingTunnel, setEditingTunnel] = useState<Tunnel | null>(null);
-  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [renamingTunnel, setRenamingTunnel] = useState<Tunnel | null>(null);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
   const [conflictOpen, setConflictOpen] = useState(false);
   const [logsFollow, setLogsFollow] = useState(true);
   const [notificationsEnabled, setNotificationsEnabled] = useState(
@@ -345,19 +479,39 @@ export default function App() {
   });
 
   const statuses = statusQuery.data ?? [];
-  const selected = useMemo(
-    () => statuses.find((item) => item.tunnel.id === selectedId) ?? null,
-    [selectedId, statuses],
-  );
+  const rememberedId = window.localStorage.getItem("autossh-desk.selectedTunnel") ??
+    window.localStorage.getItem("wikitunnel.selectedTunnel");
+  const selected = tunnelHash
+    ? statuses.find((item) => tunnelHref(item.tunnel.id) === tunnelHash) ?? null
+    : statuses.find((item) => item.tunnel.id === rememberedId) ?? statuses[0] ?? null;
+  const selectedId = selected?.tunnel.id ?? null;
+
+  const navigateToTunnel = useCallback((id: string | null, replace = false) => {
+    const { hash, pathname, search } = window.location;
+    const nextHash = id ? tunnelHref(id) : "";
+    if (hash !== nextHash) {
+      const url = nextHash || `${pathname}${search}`;
+      if (replace) window.history.replaceState(null, "", url);
+      else window.history.pushState(null, "", url);
+    }
+    setTunnelHash(nextHash);
+  }, []);
 
   useEffect(() => {
-    if (!statuses.length) return;
-    if (!selectedId || !statuses.some((item) => item.tunnel.id === selectedId)) {
-      const nextId = statuses[0].tunnel.id;
-      setSelectedId(nextId);
-      window.localStorage.setItem("autossh-desk.selectedTunnel", nextId);
-    }
-  }, [selectedId, statuses]);
+    const syncLocation = () => setTunnelHash(window.location.hash);
+    window.addEventListener("hashchange", syncLocation);
+    window.addEventListener("popstate", syncLocation);
+    return () => {
+      window.removeEventListener("hashchange", syncLocation);
+      window.removeEventListener("popstate", syncLocation);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    window.localStorage.setItem("autossh-desk.selectedTunnel", selectedId);
+    if (!window.location.hash) navigateToTunnel(selectedId, true);
+  }, [navigateToTunnel, selectedId, tunnelHash]);
 
   useEffect(() => {
     window.localStorage.setItem(
@@ -500,8 +654,7 @@ export default function App() {
     if (!selected) return;
     void runAction("duplicate", async () => {
       const created = await api.duplicate(selected.tunnel.id);
-      setSelectedId(created.tunnel.id);
-      window.localStorage.setItem("autossh-desk.selectedTunnel", created.tunnel.id);
+      await showCreatedTunnel(created);
       return "已复制配置，并分配了新的远端端口";
     });
   };
@@ -537,24 +690,66 @@ export default function App() {
   };
   const saveTunnel = async (payload: TunnelFields) => {
     if (editingTunnel) {
-      const updated = await api.update(editingTunnel.id, payload);
+      await api.update(editingTunnel.id, payload);
       await refresh();
       notify("隧道配置已保存", "success");
-      setSelectedId(updated.tunnel.id);
     } else {
       const created = await api.create(payload);
+      await showCreatedTunnel(created);
       await refresh();
-      setSelectedId(created.tunnel.id);
-      window.localStorage.setItem("autossh-desk.selectedTunnel", created.tunnel.id);
       notify("隧道已创建", "success");
     }
   };
-  const removeTunnel = async () => {
-    if (!selected) return;
-    await api.remove(selected.tunnel.id);
-    await queryClient.invalidateQueries({ queryKey: ["statuses"] });
-    setSelectedId(null);
+
+  const showCreatedTunnel = async (created: TunnelStatus) => {
+    await queryClient.cancelQueries({ queryKey: ["statuses"] });
+    queryClient.setQueryData<TunnelStatus[]>(["statuses"], (current = []) =>
+      current.some((item) => item.tunnel.id === created.tunnel.id) ? current : [...current, created],
+    );
+    navigateToTunnel(created.tunnel.id);
+  };
+
+  const renameTunnel = async (id: string, name: string) => {
+    const updated = await api.update(id, { name });
+    await queryClient.cancelQueries({ queryKey: ["statuses"] });
+    queryClient.setQueryData<TunnelStatus[]>(["statuses"], (current) =>
+      current?.map((item) => item.tunnel.id === id ? { ...item, tunnel: updated.tunnel } : item),
+    );
+    void queryClient.invalidateQueries({ queryKey: ["statuses"] });
+    notify("隧道名称已保存", "success");
+  };
+
+  const removeTunnel = async (id: string) => {
+    try {
+      await api.remove(id);
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 404) throw error;
+    }
+    await queryClient.cancelQueries({ queryKey: ["statuses"] });
+    const current = queryClient.getQueryData<TunnelStatus[]>(["statuses"]) ?? statuses;
+    const index = current.findIndex((item) => item.tunnel.id === id);
+    const remaining = current.filter((item) => item.tunnel.id !== id);
+    queryClient.setQueryData(["statuses"], remaining);
+    if (window.location.hash === tunnelHref(id)) {
+      const next = remaining[Math.max(index, 0)] ?? remaining.at(-1);
+      navigateToTunnel(next?.tunnel.id ?? null, true);
+    }
+    void queryClient.invalidateQueries({ queryKey: ["statuses"] });
     notify("隧道配置已删除", "success");
+  };
+
+  const saveOrder = async (ids: string[]) => {
+    try {
+      const ordered = await api.saveOrder(ids);
+      await queryClient.cancelQueries({ queryKey: ["statuses"] });
+      queryClient.setQueryData(["statuses"], ordered);
+      void queryClient.invalidateQueries({ queryKey: ["statuses"] });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        await queryClient.invalidateQueries({ queryKey: ["statuses"] });
+      }
+      throw error;
+    }
   };
 
   const openCreate = () => {
@@ -586,22 +781,30 @@ export default function App() {
       <Sidebar
         statuses={statuses}
         selectedId={selectedId}
-        onSelect={(id) => {
-          setSelectedId(id);
-          window.localStorage.setItem("autossh-desk.selectedTunnel", id);
-        }}
         onCreate={openCreate}
+        onSaveOrder={saveOrder}
         autosshPath={healthQuery.data?.autossh}
       />
 
       <main className="min-w-0 flex-1">
         <header className="flex h-[70px] items-center justify-between border-b border-[#dde4dc] bg-[#f5f8f3]/85 px-8 backdrop-blur-xl">
-          <div>
+          <div className="min-w-0">
             <div className="text-[10px] font-semibold tracking-[0.18em] text-[#859188] uppercase">
               Reverse proxy manager
             </div>
-            <div className="mt-1 text-sm font-semibold text-[#34483b]">
-              {selected?.tunnel.name ?? "本机隧道控制台"}
+            <div className="mt-1 flex items-center gap-2">
+              <div className="truncate text-sm font-semibold text-[#34483b]" title={selected?.tunnel.name}>
+                {selected?.tunnel.name ?? "本机隧道控制台"}
+              </div>
+              {selected ? (
+                <button
+                  type="button"
+                  onClick={() => setRenamingTunnel(selected.tunnel)}
+                  className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-[#52665a] hover:bg-[#e4ebe2]"
+                >
+                  <Pencil size={12} /> 重命名
+                </button>
+              ) : null}
             </div>
           </div>
           <div className="flex items-center gap-4">
@@ -661,7 +864,10 @@ export default function App() {
             <LoaderCircle size={19} className="animate-spin" /> 正在读取隧道配置...
           </div>
         ) : !selected ? (
-          <EmptyState onCreate={openCreate} />
+          <EmptyState
+            onCreate={openCreate}
+            onReturn={tunnelHash && statusQuery.data ? () => navigateToTunnel(null, true) : undefined}
+          />
         ) : (
           <div className="mx-auto max-w-[1500px] space-y-5 px-8 py-6">
             <section className="rounded-[26px] border border-[#dce4db] bg-[#fbfcf9] p-6 shadow-[0_10px_40px_rgba(31,55,40,0.04)]">
@@ -694,6 +900,13 @@ export default function App() {
                     <p className="mt-2 flex items-center gap-1.5 text-xs font-medium text-[#587462]">
                       <RefreshCw size={12} /> 自动保持连接 · 下次重试：
                       {formatTime(selected.runtime.next_retry_at)}，无需手动启动。
+                    </p>
+                  ) : null}
+                  {selected.tunnel.auto_clean_conflict ? (
+                    <p className="mt-2 text-xs leading-5 text-[#82632c]">
+                      {selected.tunnel.auto_reconnect
+                        ? "已授权自动清理独占端口 · 每轮故障最多一次，安全校验不通过则保留占用进程。"
+                        : "自动清理已暂停：自动重连当前关闭。"}
                     </p>
                   ) : null}
                 </div>
@@ -739,6 +952,14 @@ export default function App() {
                     className="inline-flex h-10 items-center gap-2 rounded-xl border border-[#d4ddd4] bg-white px-4 text-sm font-semibold text-[#435549] transition hover:bg-[#f2f5ef] disabled:opacity-45"
                   >
                     <Settings2 size={14} /> 设置
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteId(selected.tunnel.id)}
+                    disabled={Boolean(busy)}
+                    className="inline-flex h-10 items-center gap-2 rounded-xl border border-[#ead8d8] bg-white px-4 text-sm font-semibold text-[#a04a4a] transition hover:bg-[#fff4f4] disabled:opacity-45"
+                  >
+                    <Trash2 size={14} /> 删除
                   </button>
                 </div>
               </div>
@@ -849,13 +1070,6 @@ export default function App() {
                     className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border border-[#dce3da] bg-white text-xs font-semibold text-[#52665a] hover:bg-[#f2f5ef] disabled:opacity-45"
                   >
                     <Layers3 size={13} /> 复制配置
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeleteOpen(true)}
-                    className="flex h-9 items-center justify-center gap-1.5 rounded-lg border border-[#ead8d8] bg-white px-3 text-xs font-semibold text-[#a04a4a] hover:bg-[#fff4f4]"
-                  >
-                    <Trash2 size={13} /> 删除
                   </button>
                 </div>
               </section>
@@ -986,12 +1200,23 @@ export default function App() {
         onOpenChange={setFormOpen}
         onSubmit={saveTunnel}
       />
-      <DeleteDialog
-        open={deleteOpen}
-        onOpenChange={setDeleteOpen}
-        status={selected}
-        onConfirm={removeTunnel}
-      />
+      {renamingTunnel ? (
+        <TunnelRenameDialog
+          key={renamingTunnel.id}
+          currentName={renamingTunnel.name}
+          onClose={() => setRenamingTunnel(null)}
+          onSave={(name) => renameTunnel(renamingTunnel.id, name)}
+        />
+      ) : null}
+      {deleteId !== null ? (
+        <DeleteDialog
+          key={deleteId}
+          open
+          onOpenChange={(open) => { if (!open) setDeleteId(null); }}
+          status={statuses.find((item) => item.tunnel.id === deleteId) ?? null}
+          onConfirm={() => removeTunnel(deleteId)}
+        />
+      ) : null}
       <ConflictDialog
         open={conflictOpen}
         onOpenChange={setConflictOpen}

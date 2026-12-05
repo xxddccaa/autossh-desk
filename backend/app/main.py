@@ -15,7 +15,8 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from .config import Settings, env_setting
 from .conflict import ConflictError
@@ -31,6 +32,7 @@ from .schemas import (
     SessionResponse,
     StartResponse,
     TunnelInput,
+    TunnelOrderInput,
     TunnelPatch,
     TunnelStatus,
 )
@@ -145,6 +147,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="请先停止该隧道再修改或删除配置")
         return status
 
+    def next_display_order(session: Session) -> int:
+        last_position = session.scalar(select(func.max(Tunnel.display_order)))
+        return 0 if last_position is None else last_position + 1
+
     def ensure_unique(
         session,
         validated: dict,
@@ -186,12 +192,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         validated = payload.model_dump()
         with database.session() as session:
             ensure_unique(session, validated)
-            tunnel = Tunnel(**validated)
+            tunnel = Tunnel(**validated, display_order=next_display_order(session))
             session.add(tunnel)
             session.commit()
             session.refresh(tunnel)
             session.expunge(tunnel)
         return supervisor.status(tunnel.id)
+
+    @app.put("/api/tunnels/order", response_model=list[TunnelStatus])
+    async def update_tunnel_order(payload: TunnelOrderInput):
+        with database.session() as session:
+            tunnels = {tunnel.id: tunnel for tunnel in session.scalars(select(Tunnel))}
+            if len(payload.ids) != len(tunnels) or set(payload.ids) != tunnels.keys():
+                raise HTTPException(status_code=409, detail="隧道列表已变化，请重新排序")
+            for position, tunnel_id in enumerate(payload.ids):
+                tunnels[tunnel_id].display_order = position
+            session.commit()
+        return supervisor.statuses()
 
     @app.get("/api/tunnels/{tunnel_id}", response_model=TunnelStatus)
     async def get_tunnel(tunnel_id: str):
@@ -202,6 +219,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.patch("/api/tunnels/{tunnel_id}", response_model=TunnelStatus)
     async def update_tunnel(tunnel_id: str, payload: TunnelPatch):
+        changes = payload.model_dump(exclude_unset=True)
+        if changes.keys() == {"name"}:
+            with database.session() as session:
+                tunnel = session.get(Tunnel, tunnel_id)
+                if tunnel is None:
+                    raise HTTPException(status_code=404, detail="隧道不存在")
+                tunnel.name = changes["name"]
+                tunnel.updated_at = datetime.now(timezone.utc)
+                session.commit()
+            return supervisor.status(tunnel_id)
         require_not_managed(tunnel_id)
         try:
             await supervisor.suspend_for_config_change(tunnel_id)
@@ -212,7 +239,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if tunnel is None:
                 raise HTTPException(status_code=404, detail="隧道不存在")
             current = TunnelInput.model_validate(tunnel).model_dump()
-            current.update(payload.model_dump(exclude_unset=True))
+            cleanup_scope = {"ssh_target", "ssh_port", "identity_file", "remote_bind_host", "remote_port"}
+            if any(key in changes and changes[key] != current[key] for key in cleanup_scope):
+                current["auto_clean_conflict"] = False
+            current.update(changes)
             validated = TunnelInput.model_validate(current).model_dump()
             ensure_unique(session, validated, exclude_id=tunnel_id)
             for key, value in validated.items():
@@ -243,8 +273,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             values["name"] = f"{source.name} 副本"[:80]
             values["remote_port"] = port
             values["auto_start"] = False
+            values["auto_clean_conflict"] = False
             ensure_unique(session, values)
-            tunnel = Tunnel(**values, manually_stopped=True)
+            tunnel = Tunnel(
+                **values, manually_stopped=True, display_order=next_display_order(session)
+            )
             session.add(tunnel)
             session.commit()
             session.refresh(tunnel)
@@ -253,11 +286,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.delete("/api/tunnels/{tunnel_id}", status_code=204)
     async def delete_tunnel(tunnel_id: str):
-        require_not_managed(tunnel_id)
         try:
+            require_not_managed(tunnel_id)
             await supervisor.suspend_for_config_change(tunnel_id)
         except TunnelBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except SupervisorError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         with database.session() as session:
             tunnel = session.get(Tunnel, tunnel_id)
             if tunnel is None:

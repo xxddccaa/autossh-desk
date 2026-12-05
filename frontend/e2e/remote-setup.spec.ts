@@ -18,6 +18,7 @@ const service: TunnelFields = {
   connect_timeout: 10,
   auto_reconnect: true,
   auto_start: false,
+  auto_clean_conflict: false,
 };
 
 async function mockServices(page: Page, managed = true) {
@@ -119,7 +120,7 @@ test("shows and copies commands for the selected tunnel without executing them",
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem("copied-command"))).toBe(remoteCommands(service).socat);
   await panel.getByRole("button", { name: "复制hosts 映射", exact: true }).click();
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem("copied-command"))).toBe(remoteCommands(service).hostsEntry);
-  await page.getByRole("button", { name: /文件服务/ }).click();
+  await page.getByRole("link", { name: /文件服务/ }).click();
   const other = remoteCommands({ ...service, remote_port: 18444, target_host: "files.example.com" });
   await panel.getByRole("button", { name: "复制socat 命令", exact: true }).click();
   await expect.poll(() => page.evaluate(() => sessionStorage.getItem("copied-command"))).toBe(other.socat);

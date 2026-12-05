@@ -70,6 +70,7 @@ export interface TunnelFields {
   connect_timeout: number;
   auto_reconnect: boolean;
   auto_start: boolean;
+  auto_clean_conflict: boolean;
 }
 
 export interface Tunnel extends TunnelFields {
@@ -188,6 +189,11 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
 
 export const api = {
   statuses: () => request<TunnelStatus[]>("/api/tunnels"),
+  saveOrder: (ids: string[]) =>
+    request<TunnelStatus[]>("/api/tunnels/order", {
+      method: "PUT",
+      body: JSON.stringify({ ids }),
+    }),
   health: () => request<HealthResponse>("/api/health"),
   logs: async (id: string) => {
     const response = await fetch(`/api/tunnels/${id}/logs`, { cache: "no-store" });

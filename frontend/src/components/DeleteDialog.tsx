@@ -14,6 +14,7 @@ export function DeleteDialog({ open, onOpenChange, status, onConfirm }: Props) {
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const managed = status?.runtime.managed ?? false;
+  const transitioning = status?.runtime.state === "starting" || status?.runtime.state === "stopping";
 
   const remove = async () => {
     setDeleting(true);
@@ -31,7 +32,7 @@ export function DeleteDialog({ open, onOpenChange, status, onConfirm }: Props) {
   return (
     <Modal
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={(nextOpen) => { if (!deleting) onOpenChange(nextOpen); }}
       title="删除隧道"
       description="配置删除后无法从界面恢复。日志文件暂时保留。"
     >
@@ -39,12 +40,12 @@ export function DeleteDialog({ open, onOpenChange, status, onConfirm }: Props) {
         <div className="rounded-xl border border-[#efcaca] bg-[#fff6f6] p-4 text-sm leading-6 text-[#873f3f]">
           <div className="flex items-center gap-2 font-semibold">
             <AlertTriangle size={17} />
-            确认删除 “{status?.tunnel.name}”？
+            {status ? `确认删除 “${status.tunnel.name}”？` : "隧道不存在或已删除"}
           </div>
           <p className="mt-1 text-[#9b5d5d]">
-            {managed
-              ? "该隧道由 AutoSSH Desk 管理。请先返回页面停止隧道，再删除配置。"
-              : "此操作不会终止远端其他会话，也不会删除远端端口。"}
+            {transitioning
+              ? "隧道正在启动或停止，请等待操作完成。"
+              : managed ? "请先关闭此窗口并停止隧道，再删除配置。" : null}
           </p>
         </div>
         {error ? (
@@ -56,6 +57,7 @@ export function DeleteDialog({ open, onOpenChange, status, onConfirm }: Props) {
       <div className="flex justify-end gap-2 border-t border-[#e5e9e2] bg-[#f7f9f5] px-7 py-4">
         <button
           type="button"
+          disabled={deleting}
           onClick={() => onOpenChange(false)}
           className="h-10 rounded-xl border border-[#d7ded5] bg-white px-4 text-sm font-medium text-[#506058] hover:bg-[#f0f3ed]"
         >
@@ -63,7 +65,7 @@ export function DeleteDialog({ open, onOpenChange, status, onConfirm }: Props) {
         </button>
         <button
           type="button"
-          disabled={managed || deleting}
+          disabled={!status || managed || transitioning || deleting}
           onClick={() => void remove()}
           className="inline-flex h-10 items-center gap-2 rounded-xl bg-[#a73c3c] px-5 text-sm font-semibold text-white hover:bg-[#933333] disabled:cursor-not-allowed disabled:bg-[#d9c4c4]"
         >
