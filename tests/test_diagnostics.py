@@ -10,6 +10,66 @@ from backend.app.diagnostics import CommandResult, DiagnosticSnapshot, SSHConfig
 from backend.app.schemas import CheckResult, RemoteListener
 
 
+@pytest.mark.parametrize("result", [
+    CommandResult(255, "", "Connection reset by peer"),
+    CommandResult(124, "", "命令超时", timed_out=True),
+])
+def test_end_to_end_transport_failure_is_unknown(app, monkeypatch, result):
+    diagnostics = app.state.diagnostics
+    tunnel = app.state.supervisor.list_tunnels()[0]
+
+    async def run_remote(*_args, **_kwargs):
+        return result
+
+    monkeypatch.setattr(diagnostics, "run_remote", run_remote)
+    assert asyncio.run(diagnostics.end_to_end(tunnel))[0] is None
+
+
+def test_batch_uses_one_ssh_session_for_multiple_tunnels(app, monkeypatch):
+    diagnostics = app.state.diagnostics
+    tunnel = app.state.supervisor.list_tunnels()[0]
+    commands = []
+
+    async def resolve(_tunnel):
+        return SSHConfig(hostname="remote.example.com", port=22), None
+
+    async def dns_check(_host):
+        return CheckResult(key="dns", label="DNS", state="ok")
+
+    async def tcp_check(*_args):
+        return True, 1, "available"
+
+    async def run_remote(_tunnel, command, **_kwargs):
+        commands.append(command)
+        return CommandResult(
+            0,
+            "__AUTOSSH_DESK_BEGIN_0__\n"
+            "L LISTEN 127.0.0.1:15432 users:((\"sshd\",pid=456,fd=3))\n"
+            "__AUTOSSH_DESK_PROBE_0__:0\n__AUTOSSH_DESK_END_0__\n"
+            "__AUTOSSH_DESK_BEGIN_1__\n"
+            "L LISTEN 127.0.0.1:15433 users:((\"sshd\",pid=789,fd=3))\n"
+            "__AUTOSSH_DESK_PROBE_1__:1\n__AUTOSSH_DESK_END_1__\n",
+            "",
+        )
+
+    monkeypatch.setattr(diagnostics, "resolve_ssh", resolve)
+    monkeypatch.setattr(diagnostics, "_dns_check", dns_check)
+    monkeypatch.setattr(diagnostics, "_tcp_check", tcp_check)
+    monkeypatch.setattr(diagnostics, "run_remote", run_remote)
+    checked = asyncio.run(diagnostics.run_batches([tunnel, tunnel]))
+    assert len(commands) == 1
+    assert checked[tunnel.id].remote_listener.pids == [789]
+    assert checked[tunnel.id].end_to_end_known is True
+    assert checked[tunnel.id].end_to_end_ok is False
+
+
+def test_batch_inspection_script_is_valid_shell(app):
+    diagnostics = app.state.diagnostics
+    tunnel = app.state.supervisor.list_tunnels()[0]
+    result = asyncio.run(run_command(["/bin/sh", "-n", "-c", diagnostics._inspection_script([tunnel])], 3))
+    assert result.ok, result.message
+
+
 @pytest.mark.parametrize(
     ("result", "retryable"),
     [

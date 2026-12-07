@@ -7,5 +7,5 @@ if [[ ! -x .venv/bin/python || ! -f frontend/dist/index.html ]]; then
   ./setup.sh
 fi
 
-exec .venv/bin/python app.py
+exec .venv/bin/python app.py --foreground "$@"
 

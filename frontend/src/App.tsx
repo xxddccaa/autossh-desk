@@ -68,11 +68,74 @@ import {
   formatTime,
   stateMeta,
 } from "./lib/format";
+import { autosshCommand } from "./lib/commands";
 
 interface ToastState {
   id: number;
   tone: "success" | "error" | "info";
   message: string;
+}
+
+interface ServerGroup {
+  sshTarget: string;
+  items: TunnelStatus[];
+  aggregateState: TunnelState;
+  connectedCount: number;
+  attentionCount: number;
+}
+
+const ATTENTION_STATES: TunnelState[] = [
+  "port_conflict",
+  "error",
+  "ssh_unreachable",
+  "target_unreachable",
+];
+
+function aggregateServerState(items: TunnelStatus[]): TunnelState {
+  const states = items.map((item) => item.runtime.state);
+  const priority: TunnelState[] = [
+    "error",
+    "port_conflict",
+    "ssh_unreachable",
+    "target_unreachable",
+    "reconnecting",
+    "starting",
+    "stopping",
+    "connected",
+    "stopped",
+  ];
+  for (const state of priority) {
+    if (states.includes(state)) return state;
+  }
+  return "stopped";
+}
+
+function groupByServer(statuses: TunnelStatus[]): ServerGroup[] {
+  const map = new Map<string, TunnelStatus[]>();
+  for (const item of statuses) {
+    const key = item.tunnel.ssh_target;
+    const list = map.get(key);
+    if (list) list.push(item);
+    else map.set(key, [item]);
+  }
+  return Array.from(map.entries()).map(([sshTarget, items]) => ({
+    sshTarget,
+    items,
+    aggregateState: aggregateServerState(items),
+    connectedCount: items.filter((item) => item.runtime.state === "connected").length,
+    attentionCount: items.filter((item) => ATTENTION_STATES.includes(item.runtime.state)).length,
+  }));
+}
+
+function nextAvailablePort(items: TunnelStatus[]): number {
+  const used = new Set(items.map((item) => item.tunnel.remote_port));
+  let candidate = items.length ? Math.max(...items.map((item) => item.tunnel.remote_port)) + 1 : 15432;
+  if (candidate > 65535) candidate = 15432;
+  for (let i = 0; i < 65535; i += 1) {
+    if (!used.has(candidate)) return candidate;
+    candidate = candidate < 65535 ? candidate + 1 : 1024;
+  }
+  return 15432;
 }
 
 function tunnelHref(id: string): string {
@@ -139,7 +202,7 @@ function CheckCard({ check }: { check: CheckResult }) {
           ) : null}
         </div>
         <p className="mt-1.5 line-clamp-2 text-xs leading-5 text-[#718078]" title={check.detail}>
-          {check.detail || "等待检查"}
+          {check.detail || (check.state === "ok" ? "通过" : "等待检查")}
         </p>
       </div>
     </div>
@@ -169,35 +232,39 @@ function InfoCell({
 
 function Sidebar({
   statuses,
+  groups,
   selectedId,
+  selectedServer,
   onCreate,
   onSaveOrder,
   autosshPath,
 }: {
   statuses: TunnelStatus[];
+  groups: ServerGroup[];
   selectedId: string | null;
+  selectedServer: string | null;
   onCreate: () => void;
   onSaveOrder: (ids: string[]) => Promise<void>;
   autosshPath: string | null | undefined;
 }) {
   const [draftOrder, setDraftOrder] = useState<string[] | null>(null);
-  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [draggedTarget, setDraggedTarget] = useState<string | null>(null);
   const [savingOrder, setSavingOrder] = useState(false);
   const [sortError, setSortError] = useState<string | null>(null);
-  const statusesById = new Map(statuses.map((item) => [item.tunnel.id, item]));
-  const visibleStatuses = draftOrder
-    ? draftOrder.map((id) => statusesById.get(id)).filter((item) => item !== undefined)
-    : statuses;
+  const groupsByTarget = new Map(groups.map((group) => [group.sshTarget, group]));
+  const visibleGroups = draftOrder
+    ? draftOrder.map((target) => groupsByTarget.get(target)).filter((group) => group !== undefined)
+    : groups;
 
-  const move = (id: string, targetId: string | undefined) => {
+  const move = (target: string, destination: string | undefined) => {
     setDraftOrder((current) => {
-      if (!current || savingOrder || !targetId) return current;
-      const from = current.indexOf(id);
-      const to = current.indexOf(targetId);
+      if (!current || savingOrder || !destination) return current;
+      const from = current.indexOf(target);
+      const to = current.indexOf(destination);
       if (from < 0 || to < 0 || from === to) return current;
       const reordered = [...current];
       reordered.splice(from, 1);
-      reordered.splice(to, 0, id);
+      reordered.splice(to, 0, target);
       return reordered;
     });
   };
@@ -207,7 +274,10 @@ function Sidebar({
     setSavingOrder(true);
     setSortError(null);
     try {
-      await onSaveOrder(draftOrder);
+      const flattenedIds = draftOrder.flatMap(
+        (target) => groupsByTarget.get(target)?.items.map((item) => item.tunnel.id) ?? [],
+      );
+      await onSaveOrder(flattenedIds);
       setDraftOrder(null);
     } catch (error) {
       setSortError(error instanceof Error ? error.message : "保存顺序失败");
@@ -219,9 +289,7 @@ function Sidebar({
 
   const connected = statuses.filter((item) => item.runtime.state === "connected").length;
   const attention = statuses.filter((item) =>
-    ["port_conflict", "error", "ssh_unreachable", "target_unreachable"].includes(
-      item.runtime.state,
-    ),
+    ATTENTION_STATES.includes(item.runtime.state),
   ).length;
 
   return (
@@ -248,7 +316,10 @@ function Sidebar({
       </button>
 
       <div className="mt-6 flex min-h-7 items-center justify-between gap-2 px-2 text-[11px] font-medium tracking-[0.08em] text-[#8ca097] uppercase">
-        <span>隧道 <span className="ml-1">{statuses.length}</span></span>
+        <span>
+          服务器 <span className="ml-1">{groups.length}</span>
+          <span className="ml-1.5 text-[#5e7569]">· {statuses.length} 转发</span>
+        </span>
         {draftOrder ? (
           <div className="flex gap-1.5">
             <button
@@ -271,12 +342,12 @@ function Sidebar({
               {savingOrder ? "保存中" : "保存"}
             </button>
           </div>
-        ) : statuses.length > 1 ? (
+        ) : groups.length > 1 ? (
           <button
             type="button"
             onClick={() => {
               setSortError(null);
-              setDraftOrder(statuses.map((item) => item.tunnel.id));
+              setDraftOrder(groups.map((group) => group.sshTarget));
             }}
             className="rounded-md px-2 py-1 text-[#c5d6cb] hover:bg-white/10"
           >
@@ -287,44 +358,47 @@ function Sidebar({
       {sortError ? <p role="alert" className="mt-2 px-2 text-xs text-[#ffbdac]">{sortError}</p> : null}
 
       <div className="scrollbar-thin mt-3 flex-1 space-y-2 overflow-y-auto">
-        {visibleStatuses.map((item, index) => {
-          const { id, name } = item.tunnel;
-          const active = selectedId === id;
+        {visibleGroups.map((group, index) => {
+          const { sshTarget, items } = group;
+          const active = selectedServer === sshTarget;
+          const targetTunnel =
+            (active && items.find((item) => item.tunnel.id === selectedId)) || items[0];
+          const ports = items.map((item) => `:${item.tunnel.remote_port}`).join(" ");
           return (
             <div
-              key={id}
+              key={sshTarget}
               className="flex items-center gap-1"
               onDragOver={(event) => {
-                if (draggedId && !savingOrder) {
+                if (draggedTarget && !savingOrder) {
                   event.preventDefault();
                   event.dataTransfer.dropEffect = "move";
                 }
               }}
               onDrop={(event) => {
-                if (!draggedId) return;
+                if (!draggedTarget) return;
                 event.preventDefault();
-                move(draggedId, id);
-                setDraggedId(null);
+                move(draggedTarget, sshTarget);
+                setDraggedTarget(null);
               }}
             >
               {draftOrder ? (
                 <span
                   draggable={!savingOrder}
-                  aria-label={`拖动 ${name}`}
-                  title={`拖动 ${name}`}
+                  aria-label={`拖动 ${sshTarget}`}
+                  title={`拖动 ${sshTarget}`}
                   onDragStart={(event) => {
                     event.dataTransfer.effectAllowed = "move";
-                    event.dataTransfer.setData("text/plain", id);
-                    setDraggedId(id);
+                    event.dataTransfer.setData("text/plain", sshTarget);
+                    setDraggedTarget(sshTarget);
                   }}
-                  onDragEnd={() => setDraggedId(null)}
+                  onDragEnd={() => setDraggedTarget(null)}
                   className="shrink-0 cursor-grab rounded-md p-0.5 text-[#b1c9ba] hover:bg-white/10 active:cursor-grabbing"
                 >
                   <GripVertical size={16} />
                 </span>
               ) : null}
               <a
-                href={tunnelHref(id)}
+                href={tunnelHref(targetTunnel.tunnel.id)}
                 draggable={false}
                 aria-current={active ? "page" : undefined}
                 className={`group min-w-0 flex-1 rounded-2xl border px-3.5 py-3.5 text-left transition ${
@@ -335,8 +409,10 @@ function Sidebar({
               >
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex min-w-0 items-center gap-2.5">
-                    <StatusDot state={item.runtime.state} />
-                    <span className="truncate text-sm font-semibold text-[#f0f6f1]">{name}</span>
+                    <StatusDot state={group.aggregateState} />
+                    <span className="truncate font-mono text-sm font-semibold text-[#f0f6f1]">
+                      {sshTarget}
+                    </span>
                   </div>
                   <ChevronRight
                     size={14}
@@ -344,30 +420,33 @@ function Sidebar({
                   />
                 </div>
                 <div className="mt-2 flex items-center gap-1.5 pl-[20px] font-mono text-[10px] text-[#8da197]">
-                  <span className="truncate">{item.tunnel.ssh_target}</span>
+                  <span className="shrink-0">{items.length} 条转发</span>
                   <span className="text-[#52685d]">/</span>
-                  <span>:{item.tunnel.remote_port}</span>
+                  <span className="truncate">{ports}</span>
                 </div>
-                <div className="mt-2 pl-[20px]">
-                  <StatusBadge state={item.runtime.state} compact />
+                <div className="mt-2 flex items-center justify-between gap-2 pl-[20px]">
+                  <StatusBadge state={group.aggregateState} compact />
+                  <span className="text-[10px] text-[#8da197]">
+                    {group.connectedCount}/{items.length} 已连接
+                  </span>
                 </div>
               </a>
               {draftOrder ? (
                 <div className="flex shrink-0 flex-col gap-1 text-[#c5d6cb]">
                   <button
                     type="button"
-                    aria-label={`上移 ${name}`}
+                    aria-label={`上移 ${sshTarget}`}
                     disabled={savingOrder || index === 0}
-                    onClick={() => move(id, visibleStatuses[index - 1]?.tunnel.id)}
+                    onClick={() => move(sshTarget, visibleGroups[index - 1]?.sshTarget)}
                     className="rounded-md p-1 hover:bg-white/10 disabled:opacity-30"
                   >
                     <ArrowUp size={14} />
                   </button>
                   <button
                     type="button"
-                    aria-label={`下移 ${name}`}
-                    disabled={savingOrder || index === visibleStatuses.length - 1}
-                    onClick={() => move(id, visibleStatuses[index + 1]?.tunnel.id)}
+                    aria-label={`下移 ${sshTarget}`}
+                    disabled={savingOrder || index === visibleGroups.length - 1}
+                    onClick={() => move(sshTarget, visibleGroups[index + 1]?.sshTarget)}
                     className="rounded-md p-1 hover:bg-white/10 disabled:opacity-30"
                   >
                     <ArrowDown size={14} />
@@ -444,6 +523,7 @@ export default function App() {
   const [busy, setBusy] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editingTunnel, setEditingTunnel] = useState<Tunnel | null>(null);
+  const [formPreset, setFormPreset] = useState<Partial<TunnelFields> | null>(null);
   const [renamingTunnel, setRenamingTunnel] = useState<Tunnel | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [conflictOpen, setConflictOpen] = useState(false);
@@ -479,12 +559,16 @@ export default function App() {
   });
 
   const statuses = statusQuery.data ?? [];
+  const serverGroups = groupByServer(statuses);
   const rememberedId = window.localStorage.getItem("autossh-desk.selectedTunnel") ??
     window.localStorage.getItem("wikitunnel.selectedTunnel");
   const selected = tunnelHash
     ? statuses.find((item) => tunnelHref(item.tunnel.id) === tunnelHash) ?? null
     : statuses.find((item) => item.tunnel.id === rememberedId) ?? statuses[0] ?? null;
   const selectedId = selected?.tunnel.id ?? null;
+  const selectedGroup = selected
+    ? serverGroups.find((group) => group.sshTarget === selected.tunnel.ssh_target) ?? null
+    : null;
 
   const navigateToTunnel = useCallback((id: string | null, replace = false) => {
     const { hash, pathname, search } = window.location;
@@ -754,6 +838,19 @@ export default function App() {
 
   const openCreate = () => {
     setEditingTunnel(null);
+    setFormPreset(null);
+    setFormOpen(true);
+  };
+  const openCreateForServer = (group: ServerGroup) => {
+    const sample = group.items[0]?.tunnel;
+    setEditingTunnel(null);
+    setFormPreset({
+      name: `${group.sshTarget} 转发`,
+      ssh_target: group.sshTarget,
+      ssh_port: sample?.ssh_port ?? null,
+      identity_file: sample?.identity_file ?? null,
+      remote_port: nextAvailablePort(group.items),
+    });
     setFormOpen(true);
   };
   const openEdit = () => {
@@ -763,7 +860,20 @@ export default function App() {
       return;
     }
     setEditingTunnel(selected.tunnel);
+    setFormPreset(null);
     setFormOpen(true);
+  };
+  const startServerAll = (group: ServerGroup) => {
+    void runAction("startAll", async () => {
+      await api.startServer(group.sshTarget);
+      return `已合并启动 ${group.sshTarget} 的 ${group.items.length} 条转发`;
+    });
+  };
+  const stopServerAll = (group: ServerGroup) => {
+    void runAction("stopAll", async () => {
+      await api.stopServer(group.sshTarget);
+      return `已停止 ${group.sshTarget} 的全部转发`;
+    });
   };
 
   const logs = logsQuery.data ?? "";
@@ -780,7 +890,9 @@ export default function App() {
     <div className="flex min-h-screen bg-[#edf1eb]">
       <Sidebar
         statuses={statuses}
+        groups={serverGroups}
         selectedId={selectedId}
+        selectedServer={selected?.tunnel.ssh_target ?? null}
         onCreate={openCreate}
         onSaveOrder={saveOrder}
         autosshPath={healthQuery.data?.autossh}
@@ -870,6 +982,121 @@ export default function App() {
           />
         ) : (
           <div className="mx-auto max-w-[1500px] space-y-5 px-8 py-6">
+            {selectedGroup ? (
+              <section className="rounded-[24px] border border-[#dce4db] bg-[#fbfcf9] p-5 shadow-[0_8px_30px_rgba(31,55,40,0.035)]">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-[#dce5dc] bg-[#eef4ed] text-[#355c44]">
+                      <Server size={18} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2.5">
+                        <h2 className="truncate font-mono text-base font-semibold text-[#1d3025]">
+                          {selectedGroup.sshTarget}
+                        </h2>
+                        <StatusBadge state={selectedGroup.aggregateState} compact />
+                      </div>
+                      <p className="mt-0.5 text-xs text-[#718078]">
+                        {selectedGroup.items.length} 条端口转发 · {selectedGroup.connectedCount} 已连接
+                        {selectedGroup.attentionCount > 0
+                          ? ` · ${selectedGroup.attentionCount} 需处理`
+                          : ""}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => startServerAll(selectedGroup)}
+                      disabled={
+                        Boolean(busy) ||
+                        selectedGroup.items.every((item) => item.runtime.managed)
+                      }
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[#28563b] px-3.5 text-xs font-semibold text-white transition hover:bg-[#20462f] disabled:opacity-45"
+                    >
+                      <Play size={12} fill="currentColor" /> 全部启动
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => stopServerAll(selectedGroup)}
+                      disabled={
+                        Boolean(busy) ||
+                        selectedGroup.items.every(
+                          (item) =>
+                            item.runtime.state === "stopped" &&
+                            !item.runtime.managed &&
+                            !item.runtime.external_tunnel,
+                        )
+                      }
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#d4ddd4] bg-white px-3.5 text-xs font-semibold text-[#435549] transition hover:bg-[#f2f5ef] disabled:opacity-45"
+                    >
+                      <Square size={11} fill="currentColor" /> 全部停止
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openCreateForServer(selectedGroup)}
+                      disabled={Boolean(busy)}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#c8dacb] bg-[#eef6ef] px-3.5 text-xs font-semibold text-[#244e37] transition hover:bg-[#e3f0e5] disabled:opacity-45"
+                    >
+                      <Plus size={13} /> 新增转发
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cmd = autosshCommand(selectedGroup.items.map((item) => item.tunnel));
+                        void copyText(cmd).then(
+                          () => notify("本机等效 autossh 命令已复制", "success"),
+                          () => notify("复制失败，请检查浏览器剪贴板权限", "error"),
+                        );
+                      }}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-[#d4ddd4] bg-white px-3.5 text-xs font-semibold text-[#435549] transition hover:bg-[#f2f5ef]"
+                    >
+                      <Copy size={12} /> 复制等效 autossh 命令
+                    </button>
+                  </div>
+                </div>
+
+                <details className="mt-3 rounded-2xl border border-[#e3e9e2] bg-[#f6f8f4] px-3.5 py-2.5 text-xs text-[#5d7264]">
+                  <summary className="cursor-pointer font-medium">
+                    查看本机等效 autossh 合并命令（可直接发给服务器侧 AI）
+                  </summary>
+                  <pre className="mt-2.5 overflow-x-auto rounded-xl border border-[#dce4db] bg-white px-3 py-2.5 font-mono text-[11px] leading-5 text-[#294c36]">
+                    <code>{autosshCommand(selectedGroup.items.map((item) => item.tunnel))}</code>
+                  </pre>
+                </details>
+
+                <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {selectedGroup.items.map((item) => {
+                    const isCurrent = item.tunnel.id === selected.tunnel.id;
+                    return (
+                      <a
+                        key={item.tunnel.id}
+                        href={tunnelHref(item.tunnel.id)}
+                        className={`flex items-center justify-between gap-3 rounded-2xl border px-3.5 py-2.5 text-left transition ${
+                          isCurrent
+                            ? "border-[#70987f] bg-[#edf5ee] shadow-[0_2px_10px_rgba(39,77,53,0.06)]"
+                            : "border-[#e3e9e2] bg-white hover:border-[#c9d6cb] hover:bg-[#f6f9f5]"
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <StatusDot state={item.runtime.state} />
+                            <span className="truncate text-xs font-semibold text-[#213429]">
+                              {item.tunnel.name}
+                            </span>
+                          </div>
+                          <div className="mt-1 truncate pl-[18px] font-mono text-[11px] text-[#6d7d73]">
+                            :{item.tunnel.remote_port} → {item.tunnel.target_host}:{item.tunnel.target_port}
+                          </div>
+                        </div>
+                        <StatusBadge state={item.runtime.state} compact />
+                      </a>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : null}
+
             <section className="rounded-[26px] border border-[#dce4db] bg-[#fbfcf9] p-6 shadow-[0_10px_40px_rgba(31,55,40,0.04)]">
               <div className="flex items-start justify-between gap-6">
                 <div className="min-w-0">
@@ -1197,6 +1424,7 @@ export default function App() {
       <TunnelFormDialog
         open={formOpen}
         tunnel={editingTunnel}
+        preset={formPreset}
         onOpenChange={setFormOpen}
         onSubmit={saveTunnel}
       />

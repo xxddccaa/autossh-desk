@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,15 +36,17 @@ class Settings:
     instance_lock: bool = True
     strict_security: bool = True
     monitor_interval: float = 8.0
+    healthy_check_interval: float = 45.0
     ssh_executable: str = "/usr/bin/ssh"
 
     @classmethod
     def from_env(cls) -> "Settings":
+        frontend_dist = PROJECT_ROOT / "frontend" / "dist"
+        if not getattr(sys, "frozen", False):
+            frontend_dist = Path(env_setting("FRONTEND_DIST", str(frontend_dist))).expanduser()
         return cls(
             data_dir=Path(env_setting("DATA_DIR", str(_default_data_dir()))).expanduser(),
-            frontend_dist=Path(
-                env_setting("FRONTEND_DIST", str(PROJECT_ROOT / "frontend" / "dist"))
-            ).expanduser(),
+            frontend_dist=frontend_dist,
             host=env_setting("HOST", "127.0.0.1"),
             port=int(env_setting("PORT", "8765")),
             instance_lock=env_setting("DISABLE_INSTANCE_LOCK", "").lower()
@@ -51,6 +54,7 @@ class Settings:
             strict_security=env_setting("DISABLE_SECURITY", "").lower()
             not in {"1", "true", "yes"},
             monitor_interval=float(env_setting("MONITOR_INTERVAL", "8")),
+            healthy_check_interval=float(env_setting("HEALTHY_CHECK_INTERVAL", "45")),
             ssh_executable=env_setting("SSH", "/usr/bin/ssh"),
         )
 

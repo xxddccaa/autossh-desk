@@ -218,6 +218,16 @@ export const api = {
     request<StartResponse>(`/api/tunnels/${id}/start`, { method: "POST" }),
   stop: (id: string) =>
     request<RuntimeView>(`/api/tunnels/${id}/stop`, { method: "POST" }),
+  startServer: (ssh_target: string) =>
+    request<TunnelStatus[]>("/api/servers/start", {
+      method: "POST",
+      body: JSON.stringify({ ssh_target }),
+    }),
+  stopServer: (ssh_target: string) =>
+    request<TunnelStatus[]>("/api/servers/stop", {
+      method: "POST",
+      body: JSON.stringify({ ssh_target }),
+    }),
   restart: (id: string) =>
     request<StartResponse>(`/api/tunnels/${id}/restart`, { method: "POST" }),
   test: (id: string) =>

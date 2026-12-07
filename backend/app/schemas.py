@@ -81,6 +81,12 @@ class TunnelOrderInput(BaseModel):
     ids: list[str]
 
 
+class ServerActionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ssh_target: str = Field(min_length=1, max_length=255)
+
+
 class TunnelPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

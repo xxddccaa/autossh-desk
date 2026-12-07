@@ -1,16 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import os
 import secrets
-import threading
-import time
-import urllib.request
-import webbrowser
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -18,17 +12,19 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .config import Settings, env_setting
+from .config import Settings
 from .conflict import ConflictError
 from .database import Database
 from .diagnostics import Diagnostics
 from .events import EventBroker
+from .instance import InstanceLock
 from .models import Tunnel
 from .schemas import (
     ConflictCleanRequest,
     ConflictPreview,
     DiagnosticsResponse,
     RuntimeView,
+    ServerActionInput,
     SessionResponse,
     StartResponse,
     TunnelInput,
@@ -37,36 +33,6 @@ from .schemas import (
     TunnelStatus,
 )
 from .supervisor import SupervisorError, TunnelBusyError, TunnelSupervisor
-
-
-class InstanceLock:
-    def __init__(self, path: Path):
-        self.path = path
-        self.descriptor: int | None = None
-
-    def acquire(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self.path.parent, 0o700)
-        descriptor = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(descriptor)
-            raise RuntimeError("AutoSSH Desk 已有实例运行") from exc
-        os.ftruncate(descriptor, 0)
-        os.write(descriptor, f"pid={os.getpid()}\n".encode())
-        os.fsync(descriptor)
-        os.chmod(self.path, 0o600)
-        self.descriptor = descriptor
-
-    def release(self) -> None:
-        if self.descriptor is None:
-            return
-        try:
-            fcntl.flock(self.descriptor, fcntl.LOCK_UN)
-        finally:
-            os.close(self.descriptor)
-            self.descriptor = None
 
 
 def _local_hostname(value: str) -> str | None:
@@ -316,6 +282,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except SupervisorError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.post("/api/servers/start", response_model=list[TunnelStatus])
+    async def start_server(payload: ServerActionInput):
+        try:
+            return await supervisor.start_server(payload.ssh_target)
+        except SupervisorError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/servers/stop", response_model=list[TunnelStatus])
+    async def stop_server(payload: ServerActionInput):
+        try:
+            return await supervisor.stop_server(payload.ssh_target)
+        except SupervisorError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.post("/api/tunnels/{tunnel_id}/restart", response_model=StartResponse)
     async def restart_tunnel(tunnel_id: str):
         try:
@@ -421,30 +401,4 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     return app
-
-
-def _open_when_ready(url: str) -> None:
-    health_url = f"{url}/api/health"
-    for _ in range(40):
-        try:
-            with urllib.request.urlopen(health_url, timeout=0.5) as response:
-                if response.status == 200:
-                    webbrowser.open(url)
-                    return
-        except Exception:
-            time.sleep(0.25)
-
-
-def launch() -> None:
-    import uvicorn
-
-    config = Settings.from_env()
-    if not (config.frontend_dist / "index.html").is_file():
-        raise SystemExit("前端尚未构建，请先执行 ./setup.sh")
-    app = create_app(config)
-    url = f"http://{config.host}:{config.port}"
-    if env_setting("NO_BROWSER", "").lower() not in {"1", "true", "yes"}:
-        threading.Thread(target=_open_when_ready, args=(url,), daemon=True).start()
-    print(f"AutoSSH Desk: {url}")
-    uvicorn.run(app, host=config.host, port=config.port, log_level="info")
 

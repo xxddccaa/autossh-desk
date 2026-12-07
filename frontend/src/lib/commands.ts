@@ -19,6 +19,28 @@ export function sshCommand(
   return args.join(" ");
 }
 
+export function autosshCommand(tunnels: TunnelFields[]): string {
+  if (!tunnels.length) return "";
+  const primary = tunnels[0];
+  const lines = [
+    "AUTOSSH_GATETIME=0 AUTOSSH_POLL=30 autossh -M 0 -NT \\",
+    `  -o ConnectTimeout=${primary.connect_timeout} \\`,
+    "  -o ExitOnForwardFailure=yes \\",
+    `  -o ServerAliveInterval=${primary.server_alive_interval} \\`,
+    `  -o ServerAliveCountMax=${primary.server_alive_count_max} \\`,
+    "  -o TCPKeepAlive=yes \\",
+    "  -o BatchMode=yes \\",
+  ];
+  if (primary.ssh_port) lines.push(`  -p ${primary.ssh_port} \\`);
+  if (primary.identity_file) lines.push(`  -i ${shellQuote(primary.identity_file)} \\`);
+  for (const item of tunnels) {
+    const rule = `${item.remote_bind_host}:${item.remote_port}:${item.target_host}:${item.target_port}`;
+    lines.push(`  -R ${shellQuote(rule)} \\`);
+  }
+  lines.push(`  ${shellQuote(primary.ssh_target)}`);
+  return lines.join("\n");
+}
+
 export function suggestedLoopbackHost(remotePort: number): string {
   return `127.1.${Math.floor(remotePort / 256)}.${remotePort % 256}`;
 }

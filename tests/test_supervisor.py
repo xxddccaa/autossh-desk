@@ -172,6 +172,70 @@ def monitor(client, connection, *, force=False):
     )
 
 
+def test_transient_probe_failure_keeps_healthy_process_until_second_failure(
+    client, connection
+):
+    supervisor = connection.supervisor
+    record = connection.make_record()
+    supervisor._records[connection.tunnel_id] = record
+    supervisor._active.add(connection.tunnel_id)
+    runtime = supervisor._runtime(connection.tunnel_id)
+    runtime.state = "connected"
+    runtime.managed = True
+    connection.state = "ssh_transient"
+
+    client.portal.call(supervisor._check_managed, connection.tunnel_id, record)
+    assert runtime.state == "connected"
+    assert connection.stopped == []
+    assert runtime.reconnect_count == 0
+
+    client.portal.call(supervisor._check_managed, connection.tunnel_id, record)
+    assert runtime.state == "reconnecting"
+    assert connection.stopped == []
+    assert runtime.reconnect_count == 0
+
+
+def test_connected_monitor_throttles_remote_diagnostics(client, connection, clock):
+    supervisor = connection.supervisor
+    connection.state = "free"
+    record = connection.make_record()
+    supervisor._records[connection.tunnel_id] = record
+    supervisor._active.add(connection.tunnel_id)
+    runtime = supervisor._runtime(connection.tunnel_id)
+    runtime.state = "connected"
+    monitor(client, connection, force=True)
+    runs = connection.runs
+
+    monitor(client, connection)
+    assert connection.runs == runs
+    clock.now += timedelta(seconds=46)
+    monitor(client, connection)
+    assert connection.runs == runs + 1
+
+
+def test_single_target_probe_failure_does_not_kill_healthy_process(client, connection):
+    supervisor = connection.supervisor
+    record = connection.make_record()
+    supervisor._records[connection.tunnel_id] = record
+    supervisor._active.add(connection.tunnel_id)
+    runtime = supervisor._runtime(connection.tunnel_id)
+    runtime.state = "connected"
+    runtime.managed = True
+
+    async def run(_tunnel):
+        checked = snapshot("healthy")
+        checked.check("target_tcp").state = "fail"
+        return checked
+
+    connection.supervisor.diagnostics.run = run
+    client.portal.call(supervisor._check_managed, connection.tunnel_id, record)
+    assert runtime.state == "connected"
+    assert connection.stopped == []
+    client.portal.call(supervisor._check_managed, connection.tunnel_id, record)
+    assert runtime.state == "target_unreachable"
+    assert len(connection.stopped) == 1
+
+
 @pytest.mark.parametrize(
     "origin",
     ["preflight", "diagnose", "managed_log", "managed_probe", "managed_diagnose", "process_exit"],
@@ -1008,3 +1072,46 @@ def test_automatic_cleanup_and_background_start_are_serialized(client, connectio
         assert len(connection.spawned) == 1
 
     client.portal.call(exercise)
+
+
+def test_server_start_merges_multiple_forwards_into_one_autossh(client, connection, monkeypatch):
+    from backend.app.processes import build_autossh_args
+
+    supervisor = connection.supervisor
+    first = supervisor._get_tunnel(connection.tunnel_id)
+    second_resp = client.post(f"/api/tunnels/{first.id}/duplicate")
+    assert second_resp.status_code == 201
+    second_id = second_resp.json()["tunnel"]["id"]
+    second = supervisor._get_tunnel(second_id)
+
+    args = build_autossh_args(first, "/opt/homebrew/bin/autossh", extra_tunnels=[second])
+    r_flags = [args[i + 1] for i, token in enumerate(args) if token == "-R"]
+    assert len(r_flags) == 2
+    assert r_flags[0] == f"{first.remote_bind_host}:{first.remote_port}:{first.target_host}:{first.target_port}"
+    assert r_flags[1] == f"{second.remote_bind_host}:{second.remote_port}:{second.target_host}:{second.target_port}"
+
+    spawned_groups = []
+
+    async def fake_run_batches(tunnels):
+        return {tunnel.id: snapshot("free") for tunnel in tunnels}
+
+    async def fake_spawn(tunnel, _autossh_path, extra_tunnels=None):
+        record = connection.make_record()
+        spawned_groups.append((tunnel.id, [extra.id for extra in (extra_tunnels or [])]))
+        for member in [tunnel, *(extra_tunnels or [])]:
+            supervisor._records[member.id] = record
+        return record
+
+    monkeypatch.setattr(supervisor.diagnostics, "run_batches", fake_run_batches)
+    monkeypatch.setattr(supervisor, "_spawn_autossh", fake_spawn)
+
+    response = client.post("/api/servers/start", json={"ssh_target": first.ssh_target})
+    assert response.status_code == 200
+    assert len(spawned_groups) == 1
+    assert spawned_groups[0] == (first.id, [second.id])
+    assert supervisor._records[first.id] == supervisor._records[second.id]
+
+    stop_resp = client.post("/api/servers/stop", json={"ssh_target": first.ssh_target})
+    assert stop_resp.status_code == 200
+    assert first.id not in supervisor._records
+    assert second.id not in supervisor._records

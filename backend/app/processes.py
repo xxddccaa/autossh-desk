@@ -51,7 +51,11 @@ def marker_for(tunnel_id: str) -> str:
     return f"AUTOSSH_DESK_PROFILE={tunnel_id}"
 
 
-def build_autossh_args(tunnel: Tunnel, autossh_path: str) -> list[str]:
+def build_autossh_args(
+    tunnel: Tunnel,
+    autossh_path: str,
+    extra_tunnels: list[Tunnel] | None = None,
+) -> list[str]:
     args = [
         autossh_path,
         "-M",
@@ -86,13 +90,14 @@ def build_autossh_args(tunnel: Tunnel, autossh_path: str) -> list[str]:
         args.extend(["-p", str(tunnel.ssh_port)])
     if tunnel.identity_file:
         args.extend(["-i", str(Path(tunnel.identity_file).expanduser())])
-    args.extend(
-        [
-            "-R",
-            f"{tunnel.remote_bind_host}:{tunnel.remote_port}:{tunnel.target_host}:{tunnel.target_port}",
-            tunnel.ssh_target,
-        ]
-    )
+    for forward in [tunnel, *(extra_tunnels or [])]:
+        args.extend(
+            [
+                "-R",
+                f"{forward.remote_bind_host}:{forward.remote_port}:{forward.target_host}:{forward.target_port}",
+            ]
+        )
+    args.append(tunnel.ssh_target)
     return args
 
 
@@ -333,10 +338,12 @@ def record_path(records_dir: Path, tunnel_id: str) -> Path:
     return records_dir / f"{tunnel_id}.json"
 
 
-def save_record(records_dir: Path, record: ProcessRecord) -> None:
+def save_record(
+    records_dir: Path, record: ProcessRecord, *, tunnel_id: str | None = None
+) -> None:
     records_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(records_dir, 0o700)
-    path = record_path(records_dir, record.tunnel_id)
+    path = record_path(records_dir, tunnel_id or record.tunnel_id)
     temporary = path.with_suffix(".tmp")
     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:

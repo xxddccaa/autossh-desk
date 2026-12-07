@@ -12,4 +12,6 @@ data/
 screenshots/
 frontend/test-results/
 frontend/playwright-report/
+/build/
+/dist/
 

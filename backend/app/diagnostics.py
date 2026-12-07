@@ -4,6 +4,7 @@ import asyncio
 import os
 import re
 import shutil
+import shlex
 import socket
 import time
 from dataclasses import dataclass, field
@@ -116,6 +117,7 @@ class DiagnosticSnapshot:
     remote_listener: RemoteListener = field(default_factory=RemoteListener)
     end_to_end_ok: bool = False
     end_to_end_known: bool = False
+    remote_listener_known: bool = True
     autossh_path: str | None = None
     ssh_config: SSHConfig | None = None
     network_ok: bool = False
@@ -134,6 +136,11 @@ class DiagnosticSnapshot:
 class Diagnostics:
     def __init__(self, settings: Settings):
         self.settings = settings
+        self._host_locks: dict[str, asyncio.Lock] = {}
+        self._host_last_ssh_at: dict[str, float] = {}
+
+    def _host_lock(self, ssh_target: str) -> asyncio.Lock:
+        return self._host_locks.setdefault(ssh_target, asyncio.Lock())
 
     def find_autossh(self) -> str | None:
         override = env_setting("AUTOSSH", "")
@@ -209,10 +216,19 @@ class Diagnostics:
     async def run_remote(
         self, tunnel: Tunnel, remote_command: str, timeout: float = 12
     ) -> CommandResult:
-        return await run_command(
-            [*self.ssh_args(tunnel), remote_command],
-            timeout=timeout,
-        )
+        async with self._host_lock(tunnel.ssh_target):
+            if self.settings.monitor_interval >= 1.0:
+                last = self._host_last_ssh_at.get(tunnel.ssh_target, 0.0)
+                gap = time.monotonic() - last
+                if gap < 0.5:
+                    await asyncio.sleep(0.5 - gap)
+            try:
+                return await run_command(
+                    [*self.ssh_args(tunnel), remote_command],
+                    timeout=timeout,
+                )
+            finally:
+                self._host_last_ssh_at[tunnel.ssh_target] = time.monotonic()
 
     async def _tcp_check(
         self,
@@ -334,6 +350,8 @@ class Diagnostics:
         )
         result = await self.run_remote(tunnel, remote_command, timeout=12)
         if not result.ok:
+            if ssh_failure_is_retryable(result) or result.code in {124, 255}:
+                return RemoteListener(found=False, port=port), "SSH 连接失败，无法检查远端监听"
             return RemoteListener(found=False, port=port), result.message
         return await self.parse_remote_listener(tunnel, result.stdout), None
 
@@ -366,7 +384,180 @@ class Diagnostics:
             )
         if result.code == 127 or "AUTOSSH_DESK_NO_TCP_PROBE" in result.stderr:
             return None, "远端缺少 nc、bash /dev/tcp 和 python3，无法执行 TCP 监听探测"
+        if ssh_failure_is_retryable(result) or result.code in {124, 255}:
+            return None, "SSH 连接失败，无法判断远端监听，请稍后重试"
         return False, result.message
+
+    @staticmethod
+    def _inspection_script(tunnels: list[Tunnel]) -> str:
+        sections = []
+        for index, tunnel in enumerate(tunnels):
+            port = tunnel.remote_port
+            bind_host = tunnel.remote_bind_host
+            connect_host = "127.0.0.1" if bind_host in {"0.0.0.0", "localhost"} else bind_host
+            if connect_host == "::":
+                connect_host = "::1"
+            quoted_host = shlex.quote(connect_host)
+            sections.append(
+                f"echo __AUTOSSH_DESK_BEGIN_{index}__; "
+                f"listener=\"$(if command -v ss >/dev/null 2>&1; then "
+                f"ss -H -ltnp 'sport = :{port}' 2>/dev/null; "
+                f"elif command -v lsof >/dev/null 2>&1; then "
+                f"lsof -nP -iTCP:{port} -sTCP:LISTEN 2>/dev/null; "
+                "else echo __AUTOSSH_DESK_NO_LISTENER_TOOL__ >&2; exit 127; fi)\"; "
+                "printf '%s\\n' \"$listener\" | sed 's/^/L /'; "
+                "if [ -n \"$listener\" ]; then "
+                "if command -v nc >/dev/null 2>&1; then "
+                f"nc -z -w 3 {quoted_host} {port} >/dev/null 2>&1; echo __AUTOSSH_DESK_PROBE_{index}__:$?; "
+                "elif command -v bash >/dev/null 2>&1; then "
+                f"timeout 3 bash -c 'exec 3<>/dev/tcp/{connect_host}/{port}' >/dev/null 2>&1; "
+                f"echo __AUTOSSH_DESK_PROBE_{index}__:$?; "
+                "else echo __AUTOSSH_DESK_NO_TCP_PROBE__; fi; fi; "
+                f"echo __AUTOSSH_DESK_END_{index}__"
+            )
+        return "; ".join(sections)
+
+    async def run_batch(self, tunnels: list[Tunnel]) -> list[DiagnosticSnapshot]:
+        """Inspect tunnels sharing an SSH target through one authenticated session."""
+        if not tunnels:
+            return []
+        first = tunnels[0]
+        result = await self.run_remote(
+            first, self._inspection_script(tunnels), timeout=12 + len(tunnels) * 4
+        )
+        snapshots = []
+        for index, tunnel in enumerate(tunnels):
+            snapshot = DiagnosticSnapshot(autossh_path=self.find_autossh())
+            snapshot.ssh_config, _ = await self.resolve_ssh(tunnel)
+            dns = await self._dns_check(tunnel.target_host)
+            snapshot.checks.append(dns)
+            if dns.state == "ok":
+                target_ok, latency, detail = await self._tcp_check(
+                    tunnel.target_host, tunnel.target_port, tunnel.connect_timeout
+                )
+                snapshot.checks.append(
+                    CheckResult(
+                        key="target_tcp", label="目标服务端口",
+                        state="ok" if target_ok else "fail", detail=detail, latency_ms=latency,
+                    )
+                )
+                if not target_ok:
+                    snapshot.error = "目标服务不可达"
+            else:
+                snapshot.checks.append(
+                    CheckResult(key="target_tcp", label="目标服务端口", state="unknown", detail=dns.detail)
+                )
+                snapshot.error = dns.detail
+            autossh_path = snapshot.autossh_path
+            snapshot.checks.append(
+                CheckResult(
+                    key="autossh",
+                    label="autossh",
+                    state="ok" if autossh_path else "fail",
+                    detail=autossh_path or "未找到，请执行 brew install autossh",
+                )
+            )
+            forwarding_ok = not (snapshot.ssh_config and snapshot.ssh_config.configured_forwards)
+            snapshot.checks.append(
+                CheckResult(
+                    key="ssh_forwarding",
+                    label="SSH 转发隔离",
+                    state="ok" if forwarding_ok else "fail",
+                    detail=(
+                        "SSH 别名未配置额外转发"
+                        if forwarding_ok
+                        else "SSH 别名包含额外转发，请使用不含 LocalForward、RemoteForward 或 DynamicForward 的专用别名"
+                    ),
+                )
+            )
+            snapshot.ssh_auth_ok = result.ok
+            snapshot.ssh_failure_retryable = ssh_failure_is_retryable(result)
+            snapshot.checks.append(
+                CheckResult(
+                    key="ssh_tcp", label="远端 SSH 端口",
+                    state="ok" if result.ok else "fail",
+                    detail="SSH 会话已建立" if result.ok else result.message,
+                )
+            )
+            snapshot.checks.append(
+                CheckResult(
+                    key="ssh_auth", label="SSH 连接" if snapshot.ssh_failure_retryable else "SSH 认证",
+                    state="ok" if result.ok else "fail",
+                    detail="认证成功" if result.ok else result.message,
+                )
+            )
+            if not result.ok:
+                snapshot.error = "SSH 连接暂时失败" if snapshot.ssh_failure_retryable else "SSH 认证失败"
+                snapshots.append(snapshot)
+                continue
+            begin = f"__AUTOSSH_DESK_BEGIN_{index}__"
+            end = f"__AUTOSSH_DESK_END_{index}__"
+            block = result.stdout.partition(begin)[2].partition(end)[0]
+            raw = "\n".join(line[2:] for line in block.splitlines() if line.startswith("L "))
+            listener = RemoteListener(
+                found=bool(raw.strip()), address=tunnel.remote_bind_host,
+                port=tunnel.remote_port,
+                pids=sorted({int(value) for value in re.findall(r"pid=(\d+)", raw)}),
+                raw=redact_text(raw.strip(), 1600),
+            )
+            snapshot.remote_listener = listener
+            snapshot.checks.append(
+                CheckResult(
+                    key="remote_listener", label=f"远端 {tunnel.remote_port} 监听",
+                    state="warn" if listener.found else "ok",
+                    detail=(
+                        f"端口已被监听；PID {', '.join(map(str, listener.pids)) or '未知'}"
+                        if listener.found else "端口空闲"
+                    ),
+                )
+            )
+            probe = re.search(rf"__AUTOSSH_DESK_PROBE_{index}__:(\d+)", block)
+            if listener.found and probe:
+                snapshot.end_to_end_known = True
+                snapshot.end_to_end_ok = probe.group(1) == "0"
+                snapshot.checks.append(
+                    CheckResult(
+                        key="end_to_end", label="远端监听 TCP（目标未验证）",
+                        state="ok" if snapshot.end_to_end_ok else "fail",
+                        detail="远端监听接受 TCP 连接" if snapshot.end_to_end_ok else "远端监听拒绝 TCP 连接",
+                    )
+                )
+            else:
+                snapshot.checks.append(
+                    CheckResult(
+                        key="end_to_end", label="远端监听 TCP（目标未验证）", state="unknown",
+                        detail="远端端口未监听" if not listener.found else "远端缺少 TCP 探测工具",
+                    )
+                )
+            snapshots.append(snapshot)
+        return snapshots
+
+    async def run_batches(self, tunnels: list[Tunnel]) -> dict[str, DiagnosticSnapshot]:
+        groups: dict[tuple[str, int, str | None, tuple[str, ...]], list[Tunnel]] = {}
+        for tunnel in tunnels:
+            config, _ = await self.resolve_ssh(tunnel)
+            if config is None:
+                groups.setdefault((tunnel.ssh_target, tunnel.ssh_port or 22, None, ()), []).append(tunnel)
+                continue
+            key = (
+                config.hostname, config.port, config.user,
+                (str(Path(tunnel.identity_file).expanduser()) if tunnel.identity_file else "",),
+            )
+            groups.setdefault(key, []).append(tunnel)
+        results = await asyncio.gather(
+            *(self.run_batch(group) for group in groups.values()), return_exceptions=True
+        )
+        snapshots = {}
+        for group, result in zip(groups.values(), results):
+            if isinstance(result, BaseException):
+                for tunnel in group:
+                    snapshots[tunnel.id] = DiagnosticSnapshot(
+                        error="远端诊断失败", remote_listener_known=False,
+                        ssh_failure_retryable=True,
+                    )
+                continue
+            snapshots.update({tunnel.id: snapshot for tunnel, snapshot in zip(group, result)})
+        return snapshots
 
     async def run(self, tunnel: Tunnel) -> DiagnosticSnapshot:
         snapshot = DiagnosticSnapshot()
@@ -502,6 +693,7 @@ class Diagnostics:
 
         listener, listener_error = await self.remote_listener(tunnel)
         snapshot.remote_listener = listener
+        snapshot.remote_listener_known = listener_error is None
         if listener_error:
             snapshot.error = snapshot.error or listener_error
         snapshot.checks.append(

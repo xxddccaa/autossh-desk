@@ -1,6 +1,6 @@
-from backend.app.main import launch
+from backend.app.cli import main
 
 
 if __name__ == "__main__":
-    launch()
+    raise SystemExit(main())
 

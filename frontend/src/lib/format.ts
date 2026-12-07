@@ -1,5 +1,5 @@
 import type { TunnelFields, TunnelState } from "./api";
-import { listenerConnectHost, shellQuote, sshCommand } from "./commands";
+import { autosshCommand, listenerConnectHost } from "./commands";
 
 export const stateMeta: Record<
   TunnelState,
@@ -66,14 +66,13 @@ export function copyText(text: string): Promise<void> {
 
 export function connectionText(tunnel: TunnelFields): string {
   const listenerHost = listenerConnectHost(tunnel.remote_bind_host);
-  const forward = `127.0.0.1:${tunnel.remote_port}:${listenerHost}:${tunnel.remote_port}`;
   return [
     `远端客户端入口：${listenerHost}:${tunnel.remote_port}`,
     `目标服务：${tunnel.target_host}:${tunnel.target_port}`,
     "使用目标服务对应的客户端和协议；SSH 隧道只转发 TCP。",
     "",
-    "Mac 端可选本地转发命令（先确认本地监听端口空闲）：",
-    sshCommand(tunnel, ["-N", "-L", shellQuote(forward)]),
+    "Mac 端等效 autossh 反向转发命令：",
+    autosshCommand([tunnel]),
     "",
     "目标主机由运行 autossh 的本机解析和连接。HTTPS 客户端应保留原域名进行 SNI 和证书验证。",
     "服务账号和密码未包含在复制内容中。",

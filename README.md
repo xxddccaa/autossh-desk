@@ -29,10 +29,9 @@ AutoSSH Desk 是一个在本机运行的 macOS autossh 隧道管理器，用 Fas
 ## 环境要求
 
 - macOS 14 或更高版本
-- Python 3.12+
-- Node.js + pnpm（仅用于构建前端）
 - Homebrew autossh
 - 可用的 SSH key / Agent / Keychain 配置
+- 从源码构建时需要 Python 3.12+、Node.js 和 pnpm
 
 检查 autossh：
 
@@ -51,31 +50,33 @@ AutoSSH Desk 不会自动安装 autossh，也不会修改 OpenVPN 配置或 `/et
 
 ## 首次安装
 
-下载 GitHub Release 的源码压缩包并解压，或克隆本仓库。在项目目录运行：
+在源码目录运行以下命令，构建并安装适用于当前 Mac 架构的单文件可执行程序。
+
+```bash
+./build.sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 dist/autossh-desk "$HOME/.local/bin/autossh-desk"
+```
+
+将 `~/.local/bin` 加入 `PATH` 后，输入 `autossh-desk` 即可启动服务。可执行程序包含后端和前端资源，可在任意目录运行。服务就绪后会打印地址并打开浏览器，之后再次执行会打开同一个实例。
+
+- `autossh-desk status` 查看状态和实际访问地址。默认从 `127.0.0.1:8765` 开始，遇到占用顺延至 `8784`。
+- `autossh-desk --listen 127.0.0.1:9000` 指定本机端口。该端口须可用，切换正在运行的实例的端口前先停止服务。
+- `autossh-desk --no-browser` 仅打印访问地址，可直接在浏览器输入。`autossh-desk --foreground` 在当前终端运行。
+- `autossh-desk stop` 关闭管理服务。现有 SSH 隧道继续转发，服务下次启动时重新接管。
+
+源码开发可用以下命令在前台启动服务。
 
 ```bash
 ./setup.sh
-```
-
-安装脚本只在项目内创建 `.venv`，并安装 Python/npm 项目依赖、构建前端。
-
-启动：
-
-```bash
-./run.sh
-```
-
-默认监听 `http://127.0.0.1:8765` 并自动打开浏览器。如果希望手动打开：
-
-```bash
-AUTOSSH_DESK_NO_BROWSER=1 ./run.sh
+./run.sh --no-browser
 ```
 
 ## 升级与卸载
 
-升级时先退出管理服务，再在 Git 克隆目录执行 `git pull --ff-only`。如果从源码压缩包安装，就解压新版源码并进入新目录。重新执行 `./setup.sh` 和 `./run.sh` 后，应用继续读取原数据目录。
+升级时先执行 `autossh-desk stop`，再更新源码并重新构建和安装。配置从原数据目录读取。如果旧版本由自行配置的登录启动项管理，先停用并卸载该启动项，再用新命令启动。
 
-卸载时先在界面停止受管隧道，再退出管理服务并删除项目目录。配置、数据库和日志位于下文的“数据与权限”目录，备份后可按需删除。
+卸载时先在界面停止受管隧道，再执行 `autossh-desk stop` 并删除已安装的可执行文件。配置、数据库和日志位于下文的“数据与权限”目录，备份后可按需删除。
 
 ## SSH 配置
 
@@ -124,6 +125,7 @@ SSH 探测中的连接重置、连接关闭、超时或无错误输出的非零�
 ```text
 ~/Library/Application Support/AutoSSH Desk/
 ├── autossh-desk.sqlite3
+├── daemon.log
 ├── instance.lock
 ├── records/<tunnel-id>.json
 └── logs/<tunnel-id>.log

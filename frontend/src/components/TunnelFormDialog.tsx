@@ -7,6 +7,7 @@ import { Modal } from "./Modal";
 interface Props {
   open: boolean;
   tunnel: Tunnel | null;
+  preset?: Partial<TunnelFields> | null;
   onOpenChange: (open: boolean) => void;
   onSubmit: (payload: TunnelFields) => Promise<void>;
 }
@@ -45,8 +46,23 @@ const emptyForm: FormState = {
   auto_clean_conflict: false,
 };
 
-function formFromTunnel(tunnel: Tunnel | null): FormState {
-  if (!tunnel) return emptyForm;
+function formFromTunnel(
+  tunnel: Tunnel | null,
+  preset?: Partial<TunnelFields> | null,
+): FormState {
+  if (!tunnel) {
+    return {
+      ...emptyForm,
+      name: preset?.name ?? emptyForm.name,
+      ssh_target: preset?.ssh_target ?? emptyForm.ssh_target,
+      ssh_port: preset?.ssh_port ? String(preset.ssh_port) : emptyForm.ssh_port,
+      remote_bind_host: preset?.remote_bind_host ?? emptyForm.remote_bind_host,
+      remote_port: preset?.remote_port ? String(preset.remote_port) : emptyForm.remote_port,
+      target_host: preset?.target_host ?? emptyForm.target_host,
+      target_port: preset?.target_port ? String(preset.target_port) : emptyForm.target_port,
+      identity_file: preset?.identity_file ?? emptyForm.identity_file,
+    };
+  }
   return {
     name: tunnel.name,
     ssh_target: tunnel.ssh_target,
@@ -109,19 +125,19 @@ function FormSwitch({
   );
 }
 
-export function TunnelFormDialog({ open, tunnel, onOpenChange, onSubmit }: Props) {
-  const [form, setForm] = useState<FormState>(() => formFromTunnel(tunnel));
+export function TunnelFormDialog({ open, tunnel, preset, onOpenChange, onSubmit }: Props) {
+  const [form, setForm] = useState<FormState>(() => formFromTunnel(tunnel, preset));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cleanupConfirmed, setCleanupConfirmed] = useState(false);
 
   useEffect(() => {
     if (open) {
-      setForm(formFromTunnel(tunnel));
+      setForm(formFromTunnel(tunnel, preset));
       setError(null);
       setCleanupConfirmed(tunnel?.auto_clean_conflict ?? false);
     }
-  }, [open, tunnel]);
+  }, [open, preset, tunnel]);
 
   const update = <K extends keyof FormState>(key: K, value: FormState[K]) => {
     setForm((current) => ({ ...current, [key]: value }));
