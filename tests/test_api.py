@@ -570,6 +570,60 @@ def test_existing_managed_process_is_adopted_after_app_restart(
             process.wait(timeout=2)
 
 
+def test_shared_autossh_record_is_adopted_for_every_group_member(test_settings: Settings):
+    app = create_app(test_settings)
+    with app.state.database.session() as session:
+        first = session.query(Tunnel).first()
+        second = Tunnel(**tunnel_payload(name="第二隧道", remote_port=16002))
+        session.add(second)
+        session.commit()
+        first_id, second_id = first.id, second.id
+
+    executable = test_settings.data_dir / "autossh"
+    executable.symlink_to("/bin/sh")
+    marker = marker_for(first_id)
+    process = subprocess.Popen(
+        [str(executable), "-c", "read ignored", marker],
+        stdin=subprocess.PIPE,
+        start_new_session=True,
+    )
+    signature = process_signature(process.pid)
+    assert signature
+    record = ProcessRecord(
+        tunnel_id=first_id,
+        autossh_pid=process.pid,
+        pgid=process.pid,
+        started_at="2026-11-02T00:00:00+00:00",
+        process_signature=signature,
+        args_hash="shared",
+        autossh_path=str(executable),
+        marker=marker,
+        log_offset=0,
+    )
+    save_record(test_settings.records_dir, record)
+    save_record(test_settings.records_dir, record, tunnel_id=second_id)
+    try:
+        with TestClient(app) as client:
+            runtimes = {
+                item["tunnel"]["id"]: item["runtime"]
+                for item in client.get("/api/tunnels").json()
+            }
+            assert runtimes[first_id]["managed"] is True
+            assert runtimes[second_id]["managed"] is True
+            assert runtimes[first_id]["autossh_pid"] == process.pid
+            assert runtimes[second_id]["autossh_pid"] == process.pid
+            assert app.state.supervisor._records[first_id] == record
+            assert app.state.supervisor._records[second_id] == record
+    finally:
+        if process.stdin is not None:
+            process.stdin.close()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+
+
 @pytest.mark.parametrize("diagnosed_offline", [False, True])
 def test_idle_tunnel_starts_autossh_when_vpn_recovers(
     client: TestClient, monkeypatch, diagnosed_offline: bool

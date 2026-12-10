@@ -277,7 +277,7 @@ class TunnelSupervisor:
                 if record is not None:
                     continue
             else:
-                self._adopt_record(runtime, record)
+                self._adopt_record(runtime, record, tunnel_id=tunnel.id)
             if tunnel.manually_stopped and not tunnel.auto_start:
                 runtime.activity = "自动连接已暂停，点击启动恢复"
             self._publish_runtime(tunnel.id)
@@ -301,9 +301,12 @@ class TunnelSupervisor:
         except OSError:
             return True
 
-    def _adopt_record(self, runtime: RuntimeView, record: ProcessRecord) -> None:
-        self._records[record.tunnel_id] = record
-        self._active.add(record.tunnel_id)
+    def _adopt_record(
+        self, runtime: RuntimeView, record: ProcessRecord, *, tunnel_id: str | None = None
+    ) -> None:
+        target_id = tunnel_id or record.tunnel_id
+        self._records[target_id] = record
+        self._active.add(target_id)
         self._process_fields(runtime, record)
         try:
             started_at = datetime.fromisoformat(record.started_at)
@@ -320,7 +323,7 @@ class TunnelSupervisor:
         )
         if record is not None:
             save_record(self.settings.records_dir, record)
-            self._adopt_record(self._runtime(tunnel.id), record)
+            self._adopt_record(self._runtime(tunnel.id), record, tunnel_id=tunnel.id)
         return record
 
     def _wait_for_local_process(self, runtime: RuntimeView, reason: str) -> None:
