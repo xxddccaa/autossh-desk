@@ -50,7 +50,45 @@ AutoSSH Desk 不会自动安装 autossh，也不会修改 OpenVPN 配置或 `/et
 
 ## 首次安装
 
-在源码目录运行以下命令，构建并安装适用于当前 Mac 架构的单文件可执行程序。
+### macOS 常驻部署（launchd）
+
+在源码目录执行：
+
+```bash
+./install.sh
+```
+
+脚本会构建当前源码的单文件可执行程序，安装到 `~/.local/bin/autossh-desk`，写入 `~/Library/LaunchAgents/com.autossh-desk.agent.plist`，停止旧实例并重新加载 LaunchAgent。
+
+- 登录后自动启动；进程异常退出时 launchd 自动拉起。
+- 正常执行 `autossh-desk stop` 只停止管理服务，launchd 不会立刻重新拉起。
+- 这是用户级 LaunchAgent，不是 root LaunchDaemon。SSH Agent、Keychain 和用户数据都绑定当前登录会话，root 级后台服务拿不到这些凭据。
+
+服务就绪后执行：
+
+```bash
+autossh-desk status
+```
+
+默认从 `http://127.0.0.1:8765` 开始，端口占用时顺延至 `8784`。日志位于：
+
+```text
+~/Library/Logs/AutoSSHDesk/app.log
+~/Library/Logs/AutoSSHDesk/app.err.log
+```
+
+常用管理命令：
+
+```bash
+autossh-desk status
+autossh-desk stop
+launchctl kickstart -k gui/$(id -u)/com.autossh-desk.agent
+launchctl print gui/$(id -u)/com.autossh-desk.agent
+```
+
+### 仅安装可执行文件
+
+如果不创建登录启动项，只安装可执行文件：
 
 ```bash
 ./build.sh
@@ -65,18 +103,31 @@ install -m 755 dist/autossh-desk "$HOME/.local/bin/autossh-desk"
 - `autossh-desk --no-browser` 仅打印访问地址，可直接在浏览器输入。`autossh-desk --foreground` 在当前终端运行。
 - `autossh-desk stop` 关闭管理服务。现有 SSH 隧道继续转发，服务下次启动时重新接管。
 
-源码开发可用以下命令在前台启动服务。
+### 源码开发
+
+源码开发可用以下命令在前台启动服务：
 
 ```bash
 ./setup.sh
 ./run.sh --no-browser
 ```
 
+`run.sh` 仅用于开发调试，不是最终部署方式。
+
 ## 升级与卸载
 
-升级时先执行 `autossh-desk stop`，再更新源码并重新构建和安装。配置从原数据目录读取。如果旧版本由自行配置的登录启动项管理，先停用并卸载该启动项，再用新命令启动。
+升级时重新执行 `./install.sh`。脚本会构建最新版本、替换可执行文件并重载 LaunchAgent；配置、数据库和已有的 autossh 隧道沿用原状态。
 
-卸载时先在界面停止受管隧道，再执行 `autossh-desk stop` 并删除已安装的可执行文件。配置、数据库和日志位于下文的“数据与权限”目录，备份后可按需删除。
+卸载时先在界面停止受管隧道，再执行：
+
+```bash
+autossh-desk stop
+launchctl bootout gui/$(id -u)/com.autossh-desk.agent
+rm -f ~/Library/LaunchAgents/com.autossh-desk.agent.plist
+rm -f ~/.local/bin/autossh-desk
+```
+
+配置、数据库和日志位于下文的“数据与权限”目录，备份后可按需删除。
 
 ## SSH 配置
 
@@ -155,6 +206,6 @@ pnpm --dir frontend test:e2e
 ## 已知范围
 
 - 这是浏览器页面，不提供原生菜单栏图标。关闭浏览器不会停止后端；停止后端不会主动终止已运行的 autossh。
-- “随应用启动”表示打开 AutoSSH Desk 时启动隧道，不创建 macOS 登录 LaunchAgent。
+- `./install.sh` 创建用户级 LaunchAgent；`run.sh` 和直接执行可执行文件不会创建。不创建 root LaunchDaemon。
 - 状态通知使用浏览器 Notification API，可在页面右上角开启或关闭，只有页面保持打开时有效。
 

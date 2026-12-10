@@ -13,6 +13,15 @@
 - 所有写接口（`POST` / `PATCH` / `PUT` / `DELETE` `/api/*`）需先通过 `GET /api/session` 获取令牌并放入请求头 `x-autossh-desk-token`。
 - 测试 OpenVPN 对目标 HTTP/HTTPS 服务的连通性时，必须使用 `curl --noproxy '*'` 绕过终端 `HTTP_PROXY` / `HTTPS_PROXY`，因为 `ssh -R` 由本机直连目标。
 
+## 本机部署与发布
+
+- 功能开发完成且测试通过后，先询问用户是否现在部署到本机 Mac。未得到明确确认，不运行 `./install.sh`、不重启 launchd 服务、不停止正在运行的 AutoSSH Desk。
+- 用户确认后，在仓库根目录运行 `./install.sh`。它负责构建、安装到 `~/.local/bin`、写入并重载用户级 LaunchAgent。不要用 `run.sh` 或 zellij 会话作为最终部署。
+- 部署后执行 `autossh-desk status`，并检查 `GET /api/health` 与 `GET /api/tunnels`，确认原有隧道仍为 `connected` 且 `managed`。
+- 部署是用户级 LaunchAgent，不使用 `/Library/LaunchDaemons` 或 `sudo`；SSH Agent、Keychain 和用户数据都在当前登录会话中。
+- 推送到 GitHub 前先确认用户明确要求，并汇报将提交的改动范围。
+- 部署细节和升级、卸载命令见 [README.md](README.md) 的“首次安装”和“升级与卸载”章节。
+
 ## 隧道配置
 
 新增、修改或排查 AutoSSH Desk 隧道前，先阅读 [docs/ssh-tunnel-setup.md](docs/ssh-tunnel-setup.md)。
