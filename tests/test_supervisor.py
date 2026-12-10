@@ -1115,3 +1115,40 @@ def test_server_start_merges_multiple_forwards_into_one_autossh(client, connecti
     assert stop_resp.status_code == 200
     assert first.id not in supervisor._records
     assert second.id not in supervisor._records
+
+
+def test_orphaned_connected_runtime_is_rediagnosed(client, connection):
+    supervisor = connection.supervisor
+    tunnel_id = connection.tunnel_id
+    runtime = supervisor._runtime(tunnel_id)
+    runtime.state = "connected"
+    runtime.managed = False
+    connection.state = "free"
+
+    client.portal.call(supervisor._monitor_orphaned, tunnel_id)
+
+    assert runtime.state == "stopped"
+    assert connection.spawned == []
+
+
+def test_monitor_loop_rechecks_connected_runtime_without_process(client, connection):
+    supervisor = connection.supervisor
+    tunnel_id = connection.tunnel_id
+    runtime = supervisor._runtime(tunnel_id)
+    runtime.state = "connected"
+    connection.state = "free"
+
+    async def exercise():
+        supervisor.settings = replace(supervisor.settings, monitor_interval=0.01)
+        task = asyncio.create_task(supervisor._monitor_loop())
+        try:
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if runtime.state != "connected":
+                    break
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    client.portal.call(exercise)
+    assert runtime.state != "connected"

@@ -1411,6 +1411,10 @@ class TunnelSupervisor:
                     except (SupervisorError, OSError):
                         continue
                 await asyncio.gather(
+                    *(self._monitor_orphaned(tunnel.id) for tunnel in self.list_tunnels()),
+                    return_exceptions=True,
+                )
+                await asyncio.gather(
                     *(self._monitor_idle(tunnel.id) for tunnel in self.list_tunnels()),
                     return_exceptions=True,
                 )
@@ -1446,6 +1450,18 @@ class TunnelSupervisor:
                 if not verify_record(record):
                     continue
                 await self._check_managed(tunnel_id, record, snapshot=snapshots[tunnel_id])
+
+    async def _monitor_orphaned(self, tunnel_id: str) -> None:
+        runtime = self._runtime(tunnel_id)
+        if (
+            runtime.state != "connected"
+            or tunnel_id in self._records
+            or tunnel_id in self._stopping
+        ):
+            return
+        # Without a managed record no process can back a connected state, and no
+        # other monitor path revisits it, so the stale green state would persist.
+        await self.diagnose_tunnel(tunnel_id)
 
     async def _monitor_idle(self, tunnel_id: str) -> None:
         tunnel = self._get_tunnel(tunnel_id)
